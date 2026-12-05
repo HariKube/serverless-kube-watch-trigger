@@ -1,0 +1,190 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: operator-restart
+spec:
+  timeouts:
+    exec: 5m
+  skipDelete: true
+  namespace: restart
+  steps:
+  - name: Create HTTP server
+    try:
+    - apply:
+        resource:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: restart-http-trigger-webhook
+            namespace: restart
+            labels:
+              app: restart-nginx
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: restart-nginx
+            template:
+              metadata:
+                labels:
+                  app: restart-nginx
+              spec:
+                containers:
+                - name: nginx
+                  image: nginx:latest
+                  ports:
+                  - containerPort: 80
+    - apply:
+        resource:
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: restart-nginx-service
+            namespace: restart
+          spec:
+            type: NodePort
+            selector:
+              app: restart-nginx
+            ports:
+            - protocol: TCP
+              port: 8894
+              targetPort: 80
+    - script:
+        content: |
+          set -euo pipefail
+          kubectl rollout status deployment/restart-http-trigger-webhook \
+            -n restart --timeout=180s
+    - assert:
+        resource:
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: restart-http-trigger-webhook
+            namespace: restart
+          status:
+            readyReplicas: 1
+  - name: Create HTTPTrigger
+    try:
+    - apply:
+        resource:
+          apiVersion: triggers.harikube.info/v1
+          kind: HTTPTrigger
+          metadata:
+            name: restart-httptrigger
+            namespace: restart
+            labels:
+              triggers.harikube.info/distribution: item-1
+          spec:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+            namespaces:
+            - restart
+            labelSelectors:
+            - restart-test=true
+            eventTypes:
+            - ADDED
+            url:
+              service:
+                name: restart-nginx-service
+                namespace: restart
+                uri:
+                  template: "/?name={{ .metadata.name }}"
+            method: GET
+    - script:
+        content: |
+          set -euo pipefail
+          for _ in $(seq 1 90); do
+            phase=$(kubectl get httptrigger restart-httptrigger -n restart \
+              -o jsonpath='{.status.phase}' 2>/dev/null || true)
+            if [ "$phase" = "Running" ]; then
+              exit 0
+            fi
+            sleep 2
+          done
+          kubectl get httptrigger restart-httptrigger -n restart -o yaml
+          exit 1
+  - name: Deliver a pre-restart event
+    try:
+    - script:
+        content: |
+          set -euo pipefail
+          cat <<EOF | kubectl apply -f -
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: restart-before
+            namespace: restart
+            labels:
+              restart-test: "true"
+          data:
+            batch: before
+          EOF
+          for _ in $(seq 1 60); do
+            if kubectl logs -n restart deployment/restart-http-trigger-webhook 2>/dev/null \
+              | grep -Fq 'GET /?name=restart-before HTTP/1.1" 200'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "pre-restart delivery missing"
+          kubectl logs -n restart deployment/restart-http-trigger-webhook || true
+          exit 1
+  - name: Restart the operator
+    try:
+    - script:
+        content: |
+          set -euo pipefail
+          kubectl rollout restart deployment/serverless-kube-watch-trigger-controller-manager \
+            -n serverless-kube-watch-trigger-system
+          kubectl rollout status deployment/serverless-kube-watch-trigger-controller-manager \
+            -n serverless-kube-watch-trigger-system --timeout=300s
+          kubectl wait --for=jsonpath='{.status.readyReplicas}'=1 \
+            deployment/serverless-kube-watch-trigger-controller-manager \
+            -n serverless-kube-watch-trigger-system --timeout=300s
+  - name: Deliver a post-restart event
+    try:
+    - script:
+        content: |
+          set -euo pipefail
+          # Give the restarted operator a moment to rebuild its watch session
+          # and recover the trigger before firing the event.
+          for _ in $(seq 1 30); do
+            phase=$(kubectl get httptrigger restart-httptrigger -n restart \
+              -o jsonpath='{.status.phase}' 2>/dev/null || true)
+            if [ "$phase" = "Running" ]; then
+              break
+            fi
+            sleep 2
+          done
+          cat <<EOF | kubectl apply -f -
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: restart-after
+            namespace: restart
+            labels:
+              restart-test: "true"
+          data:
+            batch: after
+          EOF
+          for _ in $(seq 1 90); do
+            if kubectl logs -n restart deployment/restart-http-trigger-webhook 2>/dev/null \
+              | grep -Fq 'GET /?name=restart-after HTTP/1.1" 200'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "post-restart delivery missing"
+          kubectl get httptrigger restart-httptrigger -n restart -o yaml || true
+          kubectl logs -n restart deployment/restart-http-trigger-webhook || true
+          kubectl logs -n serverless-kube-watch-trigger-system \
+            -l control-plane=controller-manager --tail=200 || true
+          exit 1
+  - name: Cleanup test resources
+    try:
+    - delete:
+        ref:
+          apiVersion: v1
+          kind: Namespace
+          name: restart

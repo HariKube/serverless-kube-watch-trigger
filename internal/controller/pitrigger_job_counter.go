@@ -26,8 +26,12 @@ type piTriggerJobCounterRegistry struct {
 }
 
 type piTriggerJobCounter struct {
-	key               string
-	mu                sync.Mutex
+	key string
+	mu  sync.Mutex
+	// uid is the trigger incarnation the counter currently accounts for. A
+	// same-name replacement trigger starts from a clean count instead of
+	// inheriting (or being charged for) the previous incarnation's Jobs.
+	uid               ktypes.UID
 	running           int
 	lastSync          time.Time
 	completedTerminal map[ktypes.UID]struct{}
@@ -83,9 +87,10 @@ func (c *piTriggerJobCounter) reserveSlot(ctx context.Context, lister client.Cli
 	if c.completedTerminal == nil {
 		c.completedTerminal = map[ktypes.UID]struct{}{}
 	}
+	c.bindIncarnationLocked(trigger.UID)
 
 	if c.lastSync.IsZero() || time.Since(c.lastSync) >= piTriggerJobCountRefreshInterval {
-		running, currentJobs, err := countActivePiTriggerJobs(ctx, lister, trigger.Namespace, trigger.Name)
+		running, currentJobs, err := countActivePiTriggerJobs(ctx, lister, trigger)
 		if err != nil {
 			return false, c.running, err
 		}
@@ -110,12 +115,38 @@ func (c *piTriggerJobCounter) reserveSlot(ctx context.Context, lister client.Cli
 	return true, c.running, nil
 }
 
-func (c *piTriggerJobCounter) releaseTerminalJob(job *batchv1.Job) {
+// bindIncarnationLocked resets the counter when it is first used by (or
+// switches to) a different trigger incarnation. Must be called with c.mu held.
+func (c *piTriggerJobCounter) bindIncarnationLocked(uid ktypes.UID) {
+	if c.uid == uid {
+		return
+	}
+	c.uid = uid
+	c.running = 0
+	c.lastSync = time.Time{}
+	c.completedTerminal = map[ktypes.UID]struct{}{}
+}
+
+// releaseTerminalJob returns the slot held by a terminal worker Job of the
+// given trigger incarnation. Jobs of another incarnation (same trigger name,
+// different UID) are ignored so an old Job finishing cannot free capacity the
+// replacement never reserved.
+func (c *piTriggerJobCounter) releaseTerminalJob(job *batchv1.Job, trigger *triggersv1.PiTrigger) {
+	if !jobBelongsToTrigger(job, trigger) {
+		return
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if c.completedTerminal == nil {
 		c.completedTerminal = map[ktypes.UID]struct{}{}
+	}
+	if c.uid != trigger.UID {
+		// Counter still belongs to a previous incarnation (or was never used
+		// by this one): nothing was reserved for this Job here. Rebinding is
+		// left to the next reserveSlot so a fresh List seeds the count.
+		return
 	}
 	if _, ok := c.completedTerminal[job.UID]; ok {
 		return
@@ -138,11 +169,11 @@ func (c *piTriggerJobCounter) releaseReservedSlot() {
 	setPiTriggerRunningJobs(c.key, c.running)
 }
 
-func countActivePiTriggerJobs(ctx context.Context, lister client.Client, namespace, triggerName string) (int, map[ktypes.UID]struct{}, error) {
+func countActivePiTriggerJobs(ctx context.Context, lister client.Client, trigger *triggersv1.PiTrigger) (int, map[ktypes.UID]struct{}, error) {
 	jobList := &batchv1.JobList{}
 	if err := lister.List(ctx, jobList, &client.ListOptions{
-		Namespace:     namespace,
-		LabelSelector: piTriggerJobLabelSelector(triggerName),
+		Namespace:     trigger.Namespace,
+		LabelSelector: piTriggerJobLabelSelector(trigger.Name),
 	}); err != nil {
 		return 0, nil, err
 	}
@@ -151,6 +182,9 @@ func countActivePiTriggerJobs(ctx context.Context, lister client.Client, namespa
 	running := 0
 	for i := range jobList.Items {
 		job := &jobList.Items[i]
+		if !jobBelongsToTrigger(job, trigger) {
+			continue
+		}
 		currentJobs[job.UID] = struct{}{}
 		_, terminal, _ := derivePiJobResult(job)
 		if !terminal {

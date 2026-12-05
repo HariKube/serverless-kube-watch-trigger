@@ -78,7 +78,6 @@ spec:
               skillsConfigMapRef:
                 name: pi-agent-skills
               workingDir: /
-              noExtensions: true
               backoffLimit: 0
               ttlSecondsAfterFinished: 60
           EOF

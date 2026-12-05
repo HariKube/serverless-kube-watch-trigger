@@ -95,23 +95,6 @@ spec:
           kubectl wait --for=jsonpath='{.status.readyReplicas}'=3 \
             deployment/serverless-kube-watch-trigger-controller-manager \
             -n serverless-kube-watch-trigger-system --timeout=300s
-    # This step pre-scales the operator to three replicas as a test prerequisite.
-    # The replica count must be restored even when a later step fails: leftover
-    # replicas make every later suite run against an image and topology it did not ask for.
-    # The distributed rolebinding cleanup is performed below as well.
-    finally:
-    - script:
-        content: |
-          set -uo pipefail
-          kubectl delete clusterrolebinding \
-            serverless-kube-watch-trigger-distributed-rolebinding --ignore-not-found
-          kubectl delete clusterrole \
-            serverless-kube-watch-trigger-distributed-role --ignore-not-found
-          kubectl patch deployment serverless-kube-watch-trigger-controller-manager \
-            -n serverless-kube-watch-trigger-system --type:strategic \
-            -p '{"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"manager","args":["--leader-elect","--health-probe-bind-address=:8081"]}]}}}}'
-          kubectl rollout status deployment/serverless-kube-watch-trigger-controller-manager \
-            -n serverless-kube-watch-trigger-system --timeout=300s
   - name: Create webhook backend
     try:
     - apply:
@@ -324,6 +307,57 @@ spec:
               exit 1
             fi
           done
+  - name: Kill one operator replica and ensure its triggers fail over
+    try:
+    - script:
+        content: |
+          set -euo pipefail
+          ns=serverless-kube-watch-trigger-system
+          # Kill the oldest operator pod. In distributed (leaderless) mode the
+          # surviving replicas must detect the dead replica via its stale
+          # heartbeat and reclaim its partitions, so a trigger owned by the
+          # killed replica keeps delivering without manual intervention.
+          pod=$(kubectl get pods -n "$ns" -l control-plane=controller-manager \
+            --sort-by=.metadata.creationTimestamp \
+            -o jsonpath='{.items[0].metadata.name}')
+          echo "killing operator pod: $pod"
+          kubectl delete pod "$pod" -n "$ns" --wait=false
+
+          # Wait for the deployment to return to three ready replicas.
+          kubectl wait --for=jsonpath='{.status.readyReplicas}'=3 \
+            deployment/serverless-kube-watch-trigger-controller-manager \
+            -n "$ns" --timeout=300s
+
+          # Fire a fresh event; a surviving (or the replacement) replica must
+          # have taken over the trigger's partition and deliver it.
+          cat <<EOF | kubectl apply -f -
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: scale-failover
+            namespace: scaling
+            labels:
+              scale-test: "true"
+          data:
+            batch: failover
+          EOF
+
+          delivered=false
+          for _ in $(seq 1 90); do
+            if kubectl logs -n scaling deployment/scaling-http-trigger-webhook 2>/dev/null \
+              | grep -Fq 'GET /?name=scale-failover HTTP/1.1" 200'; then
+              delivered=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$delivered" != true ]; then
+            echo "missing delivery after operator replica kill"
+            kubectl get configmap distribution-partition-map -n "$ns" -o yaml || true
+            kubectl get pods -n "$ns" -l control-plane=controller-manager || true
+            kubectl logs -n "$ns" -l control-plane=controller-manager --tail=200 || true
+            exit 1
+          fi
   - name: Cleanup test resources
     try:
     - delete:
@@ -338,3 +372,24 @@ spec:
             --ignore-not-found=true
           kubectl delete clusterrole serverless-kube-watch-trigger-distributed-role \
             --ignore-not-found=true
+          kubectl patch deployment serverless-kube-watch-trigger-controller-manager \
+            -n serverless-kube-watch-trigger-system --type=strategic \
+            -p '{"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"manager","args":["--enable-leader-election=false","--health-probe-bind-address=:8081"]}]}}}}'
+          kubectl rollout status deployment/serverless-kube-watch-trigger-controller-manager \
+            -n serverless-kube-watch-trigger-system --timeout=300s
+    # Restore single-replica mode even when a step fails: leftover
+    # replicas make every later suite run against an image and topology it did not ask for.
+    finally:
+    - script:
+        content: |
+          set -uo pipefail
+          kubectl delete clusterrolebinding \
+            serverless-kube-watch-trigger-distributed-rolebinding --ignore-not-found
+          kubectl delete clusterrole \
+            serverless-kube-watch-trigger-distributed-role --ignore-not-found
+          kubectl patch deployment serverless-kube-watch-trigger-controller-manager \
+            -n serverless-kube-watch-trigger-system --type=strategic \
+            -p '{"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"manager","args":["--enable-leader-election=false","--health-probe-bind-address=:8081"]}]}}}}'
+          kubectl rollout status deployment/serverless-kube-watch-trigger-controller-manager \
+            -n serverless-kube-watch-trigger-system --timeout=300s
+

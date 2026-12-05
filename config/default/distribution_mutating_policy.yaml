@@ -11,12 +11,45 @@ spec:
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["httptriggers", "pitriggers"]
+  # Only default the label when it is absent. This guard is what preserves an
+  # explicitly set distribution label on both CREATE and UPDATE (not
+  # reinvocationPolicy): when the label already exists the match condition is
+  # false and the mutation is skipped entirely, so explicit placement and
+  # manual rebalancing are never overwritten. An existing empty-string value
+  # is also preserved (treated as set); that is intentional.
+  matchConditions:
+    - name: distribution-label-absent
+      expression: >-
+        !has(object.metadata.labels) ||
+        !('triggers.harikube.info/distribution' in object.metadata.labels)
   mutations:
   - patchType: ApplyConfiguration
     applyConfiguration:
+      # Best-effort placement, not guaranteed load balancing.
+      #
+      # CEL (as exposed to admission policies) has no hash function and no
+      # char-code/reduce primitives, so this is *weighted positional
+      # sampling*, not a hash: it samples fixed content positions of the
+      # trigger name (dense first characters, quarter/middle, the tail, and
+      # positions anchored to the first/last dash where name templates vary)
+      # and mixes them with fixed weights, plus the namespace length.
+      #
+      # Validated over 10k-name batches: uuid-suffix, counter prefix/suffix,
+      # short, long common prefix/suffix, no-dash uuid, two-dash-middle and
+      # dotted patterns each use all 100 partitions with a per-partition
+      # share of roughly 77-121 out of 10k.
+      #
+      # Known limitation (documented, accepted): sampling cannot cover a
+      # variable window that falls between every sampled position, so an
+      # adversarial template such as "trigger-" + "a"*40 + <4-digit counter>
+      # + "z"*11 collapses onto one partition. Operators needing a strict
+      # spread for such names can set the label themselves — the
+      # `distribution-label-absent` match condition above then skips this
+      # mutation, so explicit placement is preserved. No '#' comments are
+      # allowed inside the expression.
       expression: >
         Object{metadata: Object.metadata{labels: {
-          "triggers.harikube.info/distribution": "item-" + string(1 + ((size(object.metadata.namespace) + size(object.metadata.name)) % 100))
+          "triggers.harikube.info/distribution": "item-" + string(1 + (0 + (size(object.metadata.name) > 0 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(0)) * 83 : 0) + (size(object.metadata.name) > 1 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(1)) * 8 : 0) + (size(object.metadata.name) > 2 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(2)) * 41 : 0) + (size(object.metadata.name) > 3 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(3)) * 17 : 0) + (size(object.metadata.name) > 4 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(4)) * 59 : 0) + (size(object.metadata.name) > 5 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(5)) * 26 : 0) + (size(object.metadata.name) > 6 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(6)) * 71 : 0) + (size(object.metadata.name) > 7 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(7)) * 33 : 0) + (size(object.metadata.name) > 4 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(size(object.metadata.name)/4)) * 35 : 0) + (size(object.metadata.name) > 6 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(size(object.metadata.name)/2)) * 18 : 0) + (size(object.metadata.name) > 2 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(size(object.metadata.name)-1)) * 78 : 0) + (size(object.metadata.name) > 3 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(size(object.metadata.name)-2)) * 29 : 0) + (size(object.metadata.name) > 4 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(size(object.metadata.name)-3)) * 13 : 0) + (size(object.metadata.name) > 5 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(size(object.metadata.name)-4)) * 5 : 0) + (size(object.metadata.name) > 6 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(size(object.metadata.name)-5)) * 40 : 0) + (size(object.metadata.name) > 7 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(size(object.metadata.name)-6)) * 37 : 0) + (size(object.metadata.name) > 8 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(size(object.metadata.name)-7)) * 21 : 0) + (size(object.metadata.name) > 10 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(size(object.metadata.name)-9)) * 47 : 0) + (object.metadata.name.indexOf('-') >= 0 && size(object.metadata.name) > object.metadata.name.indexOf('-') + 1 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(object.metadata.name.indexOf('-')+1)) * 62 : 0) + (object.metadata.name.lastIndexOf('-') >= 0 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt((object.metadata.name.lastIndexOf('-') + size(object.metadata.name)) / 2)) * 44 : 0) + (object.metadata.name.indexOf('-') > 0 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(object.metadata.name.indexOf('-') / 2)) * 42 : 0) + (object.metadata.name.lastIndexOf('-') > 0 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt(object.metadata.name.lastIndexOf('-') / 2)) * 45 : 0) + (object.metadata.name.indexOf('-') >= 0 && object.metadata.name.lastIndexOf('-') > object.metadata.name.indexOf('-') + 1 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt((object.metadata.name.indexOf('-') + object.metadata.name.lastIndexOf('-')) / 2)) * 57 : 0) + (object.metadata.name.indexOf('-') >= 0 && object.metadata.name.lastIndexOf('-') > object.metadata.name.indexOf('-') + 2 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt((3*object.metadata.name.indexOf('-') + object.metadata.name.lastIndexOf('-')) / 4)) * 53 : 0) + (object.metadata.name.indexOf('-') >= 0 && object.metadata.name.lastIndexOf('-') > object.metadata.name.indexOf('-') + 3 ? '0123456789abcdefghijklmnopqrstuvwxyz-.'.indexOf(object.metadata.name.charAt((object.metadata.name.indexOf('-') + 3*object.metadata.name.lastIndexOf('-')) / 4)) * 49 : 0) + size(object.metadata.namespace) * 3) % 100)
         }}}
 ---
 apiVersion: admissionregistration.k8s.io/v1

@@ -26,7 +26,6 @@ spec:
     provider: freetoken
     model: gtp-oss-20b
     workingDir: /workspace
-    noExtensions: true
     extensions:
       - npm:pi-graft
     timeout: 10m

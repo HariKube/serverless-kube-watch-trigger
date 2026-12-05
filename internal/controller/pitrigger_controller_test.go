@@ -246,8 +246,7 @@ func TestDetachRunningTriggerLockedPrefersRunningTriggersCancel(t *testing.T) {
 		Recorder:            record.NewFakeRecorder(10),
 		PartitionController: partition.NewSingleWorkerController(),
 		ctx:                 context.Background(),
-		runningTriggersLock: sync.Mutex{},
-		runningTriggers:     map[string]func(){},
+		sessionRegistry:     sessionRegistry{runningTriggers: map[string]func(){}},
 		triggerLocksLock:    sync.Mutex{},
 		triggerLocks:        map[string]*sync.Mutex{},
 	}
@@ -287,8 +286,7 @@ func TestDetachRunningTriggerLockedFallsBackToSessionStop(t *testing.T) {
 		Recorder:            record.NewFakeRecorder(10),
 		PartitionController: partition.NewSingleWorkerController(),
 		ctx:                 context.Background(),
-		runningTriggersLock: sync.Mutex{},
-		runningTriggers:     map[string]func(){},
+		sessionRegistry:     sessionRegistry{runningTriggers: map[string]func(){}},
 		triggerLocksLock:    sync.Mutex{},
 		triggerLocks:        map[string]*sync.Mutex{},
 	}
@@ -357,8 +355,7 @@ func TestDetachRunningTriggerLockedUnregistersDeletionWatcher(t *testing.T) {
 		Recorder:            record.NewFakeRecorder(10),
 		PartitionController: partition.NewSingleWorkerController(),
 		ctx:                 context.Background(),
-		runningTriggersLock: sync.Mutex{},
-		runningTriggers:     map[string]func(){},
+		sessionRegistry:     sessionRegistry{runningTriggers: map[string]func(){}},
 		triggerLocksLock:    sync.Mutex{},
 		triggerLocks:        map[string]*sync.Mutex{},
 	}
@@ -462,8 +459,7 @@ func newPiReconciler() *PiTriggerReconciler {
 		Recorder:            record.NewFakeRecorder(10),
 		PartitionController: partition.NewSingleWorkerController(),
 		ctx:                 ctx,
-		runningTriggersLock: sync.Mutex{},
-		runningTriggers:     map[string]func(){},
+		sessionRegistry:     sessionRegistry{runningTriggers: map[string]func(){}},
 		triggerLocksLock:    sync.Mutex{},
 		triggerLocks:        map[string]*sync.Mutex{},
 	}
@@ -471,6 +467,18 @@ func newPiReconciler() *PiTriggerReconciler {
 		drainPiTriggerRunningTriggers(r)
 		sharedPiTriggerJobCounterRegistry.clear()
 	})
+	return r
+}
+
+// newDistributedPiReconciler builds a reconciler in distributed-partition
+// mode, where watcher sessions are fenced by a coordination Lease
+// (session-lease tests need this; the default single-worker mode is
+// leaseless).
+func newDistributedPiReconciler() *PiTriggerReconciler {
+	r := newPiReconciler()
+	r.PartitionController = partition.NewDistributedController(fake.NewSimpleClientset(), "default", "test-pod")
+	Expect(r.PartitionController.Refresh(ctx)).To(Succeed())
+	r.partitionController = r.PartitionController
 	return r
 }
 
@@ -591,7 +599,7 @@ var _ = Describe("PiTrigger Controller", func() {
 			createPiAgentConfigSecret(bgCtx, secretName)
 			createPiAgentConfigMaps(bgCtx, promptsCMName, skillsCMName)
 			trigger := &triggersv1.PiTrigger{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{partition.DistributionLabelKey: "item-1"}},
 				Spec: triggersv1.PiTriggerSpec{
 					TriggerSpec: triggersv1.TriggerSpec{
 						Resource:     metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
@@ -619,7 +627,7 @@ var _ = Describe("PiTrigger Controller", func() {
 			}
 			Expect(k8sClient.Create(bgCtx, leaseObj)).To(Succeed())
 
-			r := newPiReconciler()
+			r := newDistributedPiReconciler()
 
 			result, err := r.Reconcile(bgCtx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: ns}})
 			Expect(err).NotTo(HaveOccurred())
@@ -637,7 +645,7 @@ var _ = Describe("PiTrigger Controller", func() {
 			createPiAgentConfigMaps(bgCtx, promptsCMName, skillsCMName)
 
 			trigger := &triggersv1.PiTrigger{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{partition.DistributionLabelKey: "item-1"}},
 				Spec: triggersv1.PiTriggerSpec{
 					TriggerSpec: triggersv1.TriggerSpec{
 						Resource:     metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
@@ -655,7 +663,7 @@ var _ = Describe("PiTrigger Controller", func() {
 			Expect(k8sClient.Create(bgCtx, trigger)).To(Succeed())
 
 			expectedLease := newTriggerSessionLease("pitrigger", trigger, ns+"/"+name, trigger.Spec.LockDuration.Duration)
-			r := newPiReconciler()
+			r := newDistributedPiReconciler()
 
 			_, err := r.Reconcile(bgCtx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: ns}})
 			Expect(err).NotTo(HaveOccurred())
@@ -735,7 +743,7 @@ var _ = Describe("PiTrigger Controller", func() {
 			})
 
 			trigger := &triggersv1.PiTrigger{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{partition.DistributionLabelKey: "item-1"}},
 				Spec: triggersv1.PiTriggerSpec{
 					TriggerSpec: triggersv1.TriggerSpec{
 						Resource:   metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
@@ -762,7 +770,7 @@ var _ = Describe("PiTrigger Controller", func() {
 			}
 			Expect(k8sClient.Create(bgCtx, leaseObj)).To(Succeed())
 
-			r := newPiReconciler()
+			r := newDistributedPiReconciler()
 			Expect(r.WatchInit(bgCtx)).To(Succeed())
 
 			r.runningTriggersLock.Lock()
@@ -1717,9 +1725,13 @@ var _ = Describe("PiTrigger Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			r.runningTriggersLock.Lock()
-			_, registered := r.runningTriggers[key]
+			realStop, registered := r.runningTriggers[key]
 			r.runningTriggersLock.Unlock()
 			Expect(registered).To(BeTrue())
+			// The real stop function is swapped out below so the test can observe
+			// the cancel call; make sure the real watcher session does not leak
+			// into later specs and keep generating API traffic.
+			DeferCleanup(realStop)
 
 			r.runningTriggersLock.Lock()
 			r.runningTriggers[key] = func() { cancelCalled.Store(true) }
@@ -1793,9 +1805,9 @@ var _ = Describe("PiTrigger Controller", func() {
 			clientset := fake.NewSimpleClientset(&corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: partition.DefaultConfigMapName, Namespace: ns},
 				Data: map[string]string{
-					"heartbeat/pod-a":  time.Now().UTC().Format(time.RFC3339),
-					"heartbeat/pod-b":  time.Now().UTC().Format(time.RFC3339),
-					"partition/item-1": "pod-b",
+					"heartbeat.pod-a":  time.Now().UTC().Format(time.RFC3339),
+					"heartbeat.pod-b":  time.Now().UTC().Format(time.RFC3339),
+					"partition.item-1": "pod-b",
 				},
 			})
 			partitionController := partition.NewDistributedController(clientset, ns, "pod-a")
@@ -1850,7 +1862,7 @@ var _ = Describe("PiTrigger Controller", func() {
 
 			done, err := r.preflightReconcile(bgCtx, logr.Discard(), nsn.String(), aged)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(done).To(BeTrue())
+			Expect(done).NotTo(BeNil())
 
 			jobList := &batchv1.JobList{}
 			Eventually(func(g Gomega) {
@@ -1902,9 +1914,9 @@ var _ = Describe("PiTrigger Controller", func() {
 			clientset := fake.NewSimpleClientset(&corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: partition.DefaultConfigMapName, Namespace: ns},
 				Data: map[string]string{
-					"heartbeat/pod-a":  time.Now().UTC().Format(time.RFC3339),
-					"heartbeat/pod-b":  time.Now().UTC().Format(time.RFC3339),
-					"partition/item-1": "pod-b",
+					"heartbeat.pod-a":  time.Now().UTC().Format(time.RFC3339),
+					"heartbeat.pod-b":  time.Now().UTC().Format(time.RFC3339),
+					"partition.item-1": "pod-b",
 				},
 			})
 			partitionController := partition.NewDistributedController(clientset, ns, "pod-a")
@@ -1924,7 +1936,9 @@ var _ = Describe("PiTrigger Controller", func() {
 					Annotations: map[string]string{piTriggerSessionSecretAnnotation: liveSessionSecret},
 				},
 				Spec: triggersv1.PiTriggerSpec{
-					TriggerSpec: triggersv1.TriggerSpec{Resource: metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"}, Namespaces: []string{ns}, Timeout: metav1.Duration{Duration: 1 * time.Second}},
+					// Long enough that the live session cannot time out on its own while the
+					// spec runs; the timeout path is driven explicitly through the aged copy below.
+					TriggerSpec: triggersv1.TriggerSpec{Resource: metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"}, Namespaces: []string{ns}, Timeout: metav1.Duration{Duration: 30 * time.Second}},
 					Agent: triggersv1.PiAgentSpec{
 						Image:               "docker.io/mhmxs/pi-agent-empty:latest",
 						ConfigSecretRef:     corev1.LocalObjectReference{Name: liveSecretName},
@@ -1972,7 +1986,7 @@ var _ = Describe("PiTrigger Controller", func() {
 
 			done, err := r.preflightReconcile(bgCtx, logr.Discard(), nsn2.String(), aged)
 			Expect(err).NotTo(HaveOccurred())
-			Expect(done).To(BeTrue())
+			Expect(done).NotTo(BeNil())
 
 			jobList := &batchv1.JobList{}
 			Eventually(func(g Gomega) {
@@ -1998,10 +2012,10 @@ var _ = Describe("PiTrigger Controller", func() {
 			clientset := fake.NewSimpleClientset(&corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: partition.DefaultConfigMapName, Namespace: ns},
 				Data: map[string]string{
-					"heartbeat/pod-a":  time.Now().UTC().Format(time.RFC3339),
-					"heartbeat/pod-b":  time.Now().UTC().Format(time.RFC3339),
-					"partition/item-1": "pod-b",
-					"partition/item-2": "pod-b",
+					"heartbeat.pod-a":  time.Now().UTC().Format(time.RFC3339),
+					"heartbeat.pod-b":  time.Now().UTC().Format(time.RFC3339),
+					"partition.item-1": "pod-b",
+					"partition.item-2": "pod-b",
 				},
 			})
 			partitionController := partition.NewDistributedController(clientset, ns, "pod-a")
@@ -2037,3 +2051,125 @@ var _ = Describe("PiTrigger Controller", func() {
 		})
 	})
 })
+
+// TestCreatePiWorkerJob_SessionTriggerUniqueNamePerEvent is a regression test
+// for the bug where a session-scoped PiTrigger (one carrying
+// session/round/worker identity) dropped every event after the first on the
+// same object: the job name hash excluded the resourceVersion, so a second
+// event while the first job was still running produced the SAME job name, the
+// API returned AlreadyExists, and the dispatch was silently skipped.
+//
+// The fix embeds the resourceVersion in the hash for every branch, so:
+//   - a NEW change (new resourceVersion) -> distinct job name -> a new job
+//     is created even while the previous job is still running;
+//   - a REPLAY of the same event (same resourceVersion) -> same job name ->
+//     AlreadyExists -> idempotently skipped (still exactly-once per change).
+func TestCreatePiWorkerJob_SessionTriggerUniqueNamePerEvent(t *testing.T) {
+	ctx := context.Background()
+
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, batchv1.AddToScheme, triggersv1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatalf("add scheme: %v", err)
+		}
+	}
+
+	trigger := &triggersv1.PiTrigger{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sess-trigger",
+			Namespace: "default",
+			UID:       types.UID("trigger-uid"),
+			Labels: map[string]string{
+				piTriggerSessionLabel: "session-1",
+				piTriggerRoundLabel:   "1",
+				piTriggerWorkerLabel:  "1",
+			},
+		},
+		Spec: triggersv1.PiTriggerSpec{
+			TriggerSpec: triggersv1.TriggerSpec{
+				Resource:   metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
+				Namespaces: []string{"default"},
+			},
+			Agent: triggersv1.PiAgentSpec{
+				Image:           "docker.io/test/pi-agent:latest",
+				ConfigSecretRef: corev1.LocalObjectReference{Name: "agent-config"},
+			},
+		},
+	}
+
+	fakeClient := ctrlclientfake.NewClientBuilder().WithScheme(scheme).WithObjects(trigger).Build()
+	r := &PiTriggerReconciler{Client: fakeClient, Scheme: scheme}
+
+	obj := map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"name":      "my-config",
+			"namespace": "default",
+		},
+	}
+	dispatch := func(rv string) (string, error) {
+		eventPayload := piTriggerEventInput{
+			TriggerRefName:   "default/sess-trigger",
+			TriggerName:      trigger.Name,
+			TriggerNamespace: trigger.Namespace,
+			EventType:        string(watch.Modified),
+			ResourceVersion:  rv,
+			Object:           obj,
+		}
+		metadataPayload := piTriggerJobMetadata{
+			TriggerRefName:   "default/sess-trigger",
+			TriggerName:      trigger.Name,
+			TriggerNamespace: trigger.Namespace,
+			EventType:        string(watch.Modified),
+			ResourceVersion:  rv,
+		}
+		name, _, err := r.createPiWorkerJob(ctx, "default/sess-trigger", trigger, eventPayload, metadataPayload)
+		return name, err
+	}
+
+	countJobs := func() int {
+		jobList := &batchv1.JobList{}
+		if err := fakeClient.List(ctx, jobList, &client.ListOptions{Namespace: "default"}); err != nil {
+			t.Fatalf("list jobs: %v", err)
+		}
+		return len(jobList.Items)
+	}
+
+	// First event creates a job.
+	name1, err := dispatch("100")
+	if err != nil {
+		t.Fatalf("first dispatch: %v", err)
+	}
+	if name1 == "" {
+		t.Fatalf("expected a job name for first dispatch")
+	}
+	if got := countJobs(); got != 1 {
+		t.Fatalf("expected 1 job after first dispatch, got %d", got)
+	}
+
+	// Second event on the SAME object with a NEW resourceVersion while the
+	// first job still exists must create a SECOND, distinct job (regression:
+	// previously this collided on the name and was dropped).
+	name2, err := dispatch("101")
+	if err != nil {
+		t.Fatalf("second dispatch: %v", err)
+	}
+	if name2 == name1 {
+		t.Fatalf("expected a distinct job name for a new resourceVersion, got same name %q", name2)
+	}
+	if got := countJobs(); got != 2 {
+		t.Fatalf("expected 2 jobs after a new event on the same object, got %d", got)
+	}
+
+	// A REPLAY of the first event (same resourceVersion) must NOT create a
+	// duplicate job: it maps to the existing name and is idempotently skipped.
+	name1Replay, err := dispatch("100")
+	if err != nil {
+		t.Fatalf("replay dispatch: %v", err)
+	}
+	if name1Replay != name1 {
+		t.Fatalf("expected replay to map to original job name %q, got %q", name1, name1Replay)
+	}
+	if got := countJobs(); got != 2 {
+		t.Fatalf("expected replay to be deduplicated (2 jobs), got %d", got)
+	}
+}

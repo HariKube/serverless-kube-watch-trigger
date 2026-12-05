@@ -271,8 +271,10 @@ spec:
                     type: string
                   noExtensions:
                     default: true
-                    description: NoExtensions disables loading ambient pi extensions
-                      for the spawned worker Job.
+                    description: |-
+                      NoExtensions is deprecated and ignored: the controller never passes
+                      --no-extensions because that would also disable the helper extensions it
+                      injects. It is kept for API compatibility only.
                     type: boolean
                   prompt:
                     description: Prompt prefixes the spawned worker prompt used by
@@ -429,6 +431,29 @@ spec:
                 items:
                   type: string
                 type: array
+              lease:
+                description: |-
+                  Lease tunes the coordination.k8s.io Lease based fencing used by the
+                  controller. When omitted, the session lease is enabled, per-object
+                  serialization (PiTrigger) is enabled and the lease TTL falls back to
+                  lockDuration or the controller default.
+                properties:
+                  duration:
+                    description: |-
+                      Duration is the TTL of the session lease and object locks. It bounds how
+                      long a crashed replica blocks failover. Falls back to spec.lockDuration,
+                      then to the controller default (30s).
+                    format: duration
+                    type: string
+                  objectSerialization:
+                    description: |-
+                      ObjectSerialization enables per-object serialization: one worker Job
+                      (PiTrigger) or one HTTP call (HTTPTrigger) per watched object at a time,
+                      queued events persisted in a mailbox and processed in resourceVersion
+                      order. When omitted the controller default applies
+                      (--object-serialization, true unless changed).
+                    type: boolean
+                type: object
               lockDuration:
                 description: LockDuration enables annotation-based reconcile leasing
                   for this trigger when set to a non-zero duration.
@@ -515,6 +540,18 @@ spec:
                 - Running
                 - Error
                 type: string
+              watchCheckpoints:
+                additionalProperties:
+                  type: string
+                description: |-
+                  WatchCheckpoints records, per watch stream, the newest resourceVersion up
+                  to which every event has been durably accepted (persisted to a mailbox,
+                  turned into a worker Job or delivered). Keys are the watched namespace,
+                  or "*" for a cluster-wide watch. The controller resumes each stream from
+                  its own checkpoint after a restart or failover, so a stream with a lower
+                  resourceVersion is never skipped because another stream advanced further.
+                  Checkpoints are the contiguous accepted prefix, not the newest event seen.
+                type: object
             type: object
         type: object
     served: true

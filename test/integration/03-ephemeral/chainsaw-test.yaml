@@ -58,6 +58,8 @@ spec:
           metadata:
             name: ${TRIGGER_NAME}
             namespace: ${NS}
+            labels:
+              triggers.harikube.info/distribution: item-1
             finalizers:
             - tests.harikube.io/cleanup
           spec:
@@ -76,7 +78,6 @@ spec:
               skillsConfigMapRef:
                 name: pi-agent-skills
               workingDir: /
-              noExtensions: true
               backoffLimit: 0
               ttlSecondsAfterFinished: 60
           EOF
@@ -98,26 +99,32 @@ spec:
           for _ in $(seq 1 90); do
             DELETION_TS="$(kubectl get pitrigger ${TRIGGER_NAME} -n ${NS} -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null || true)"
             FINALIZERS="$(kubectl get pitrigger ${TRIGGER_NAME} -n ${NS} -o jsonpath='{.metadata.finalizers}' 2>/dev/null || true)"
-            JOB_NAME="$(kubectl get jobs -n ${NS} -l triggers.harikube.info/pitrigger-name=${TRIGGER_NAME} -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
-            if [ -z "${DELETION_TS}" ] || ! printf '%s' "${FINALIZERS}" | grep -q 'tests.harikube.io/cleanup' || [ -z "${JOB_NAME}" ]; then
+            # Sort by creationTimestamp and scan every candidate job instead of
+            # racing on items[0] from an unordered list; jobs churn while the
+            # trigger lingers (finalizer), so a fixed first item may vanish or
+            # rotate mid-check.
+            JOB_NAMES="$(kubectl get jobs -n ${NS} -l triggers.harikube.info/pitrigger-name=${TRIGGER_NAME} --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[*].metadata.name}' 2>/dev/null || true)"
+            if [ -z "${DELETION_TS}" ] || ! printf '%s' "${FINALIZERS}" | grep -q 'tests.harikube.io/cleanup' || [ -z "${JOB_NAMES}" ]; then
               sleep 2
               continue
             fi
 
-            INPUT_B64="$(kubectl get job ${JOB_NAME} -n ${NS} -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="PI_TRIGGER_INPUT_BASE64")].value}' 2>/dev/null || true)"
-            RESOURCE_VERSION="$(kubectl get job ${JOB_NAME} -n ${NS} -o jsonpath='{.metadata.annotations.triggers\.harikube\.info/resource-version}' 2>/dev/null || true)"
-            INPUT_JSON="$(printf '%s' "${INPUT_B64}" | base64 -d 2>/dev/null || true)"
+            for JOB_NAME in ${JOB_NAMES}; do
+              INPUT_B64="$(kubectl get job ${JOB_NAME} -n ${NS} -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="PI_TRIGGER_INPUT_BASE64")].value}' 2>/dev/null || true)"
+              RESOURCE_VERSION="$(kubectl get job ${JOB_NAME} -n ${NS} -o jsonpath='{.metadata.annotations.triggers\.harikube\.info/resource-version}' 2>/dev/null || true)"
+              INPUT_JSON="$(printf '%s' "${INPUT_B64}" | base64 -d 2>/dev/null || true)"
 
-            if [ -n "${INPUT_B64}" ] && [ -n "${RESOURCE_VERSION}" ] \
-              && printf '%s' "${INPUT_JSON}" | grep -q '"eventType":"DELETED"' \
-              && printf '%s' "${INPUT_JSON}" | grep -q 'trigger session timed out' \
-              && printf '%s' "${INPUT_JSON}" | grep -q "trigger=${NS}/${TRIGGER_NAME}" \
-              && printf '%s' "${INPUT_JSON}" | grep -q "job=${JOB_NAME}" \
-              && printf '%s' "${INPUT_JSON}" | grep -q "resourceVersion=${RESOURCE_VERSION}"; then
-              kubectl get pitrigger ${TRIGGER_NAME} -n ${NS} -o yaml
-              kubectl get job ${JOB_NAME} -n ${NS} -o yaml
-              exit 0
-            fi
+              if [ -n "${INPUT_B64}" ] && [ -n "${RESOURCE_VERSION}" ] \
+                && printf '%s' "${INPUT_JSON}" | grep -q '"eventType":"DELETED"' \
+                && printf '%s' "${INPUT_JSON}" | grep -q 'trigger session timed out' \
+                && printf '%s' "${INPUT_JSON}" | grep -q "trigger=${NS}/${TRIGGER_NAME}" \
+                && printf '%s' "${INPUT_JSON}" | grep -q "job=${JOB_NAME}" \
+                && printf '%s' "${INPUT_JSON}" | grep -q "resourceVersion=${RESOURCE_VERSION}"; then
+                kubectl get pitrigger ${TRIGGER_NAME} -n ${NS} -o yaml
+                kubectl get job ${JOB_NAME} -n ${NS} -o yaml
+                exit 0
+              fi
+            done
 
             sleep 2
           done

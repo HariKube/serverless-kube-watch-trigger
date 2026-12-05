@@ -24,11 +24,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
+	"hash/fnv"
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"text/template"
 	"time"
 
@@ -67,6 +66,19 @@ const (
 	piTriggerRoundLabel                      = "harikube.info/round"
 	piTriggerWorkerLabel                     = "harikube.info/worker"
 	piTriggerTraceIDLabel                    = "harikube.info/trace-id"
+	triggerEventReasonJobDuplicate           = "WorkerJobDuplicate"
+	triggerEventReasonJobRecreated           = "WorkerJobRecreated"
+	piTriggerWorkerFinishedRequeueAnnotation = "triggers.harikube.info/worker-finished-requeue"
+	// piTriggerTimeoutResourceVersionAnnotation records the resourceVersion
+	// pinned for the session/owner-lease timeout Job so re-dispatches while a
+	// terminating trigger lingers (finalizers) reuse the same Job identity
+	// instead of spawning a new Job per resourceVersion bump.
+	piTriggerTimeoutResourceVersionAnnotation = "triggers.harikube.info/timeout-resource-version"
+	piTriggerObjectKeyAnnotation              = "triggers.harikube.info/object-key"
+	// piTriggerUIDAnnotation records the UID of the PiTrigger incarnation that
+	// created a worker Job, so completion handling and in-flight checks never
+	// correlate Jobs of a deleted trigger with a same-name replacement.
+	piTriggerUIDAnnotation                   = "triggers.harikube.info/trigger-uid"
 	piTriggerSessionSecretAnnotation         = "harikube.info/session-secret"
 	piTriggerOutputLocationAnnotation        = "harikube.info/output-location"
 	piTriggerWorkerContainerName             = "pi-agent"
@@ -131,29 +143,33 @@ type piTriggerSubAgentDefaults struct {
 	Agent     triggersv1.PiAgentSpec `json:"agent"`
 }
 
-type piTriggerSession struct {
-	stop             func()
-	sessionLease     triggerSessionLease
-	leaseRenewerDone chan struct{}
-}
+// piTriggerSession is the per-controller name of the shared triggerSession handle.
+type piTriggerSession = triggerSession
 
 // PiTriggerReconciler reconciles a PiTrigger object.
 type PiTriggerReconciler struct {
 	client.Client
+	// APIReader, when set, is an uncached reader (manager.GetAPIReader()). All
+	// correctness decisions (in-flight Job check, Lease ownership, mailbox
+	// head) read through it; the informer cache may lag or exclude them.
+	APIReader     client.Reader
 	Scheme        *runtime.Scheme
 	DynamicClient *dynamic.DynamicClient
 	Recorder      record.EventRecorder
 
 	PartitionController *partition.Controller
-	DeletionWatcher     *triggerwatcher.GlobalDeletionWatcher
 
-	ctx                    context.Context
-	runningTriggersLock    sync.Mutex
-	runningTriggers        map[string]func()
-	runningTriggerSessions map[string]*piTriggerSession
+	// sessionRegistry holds the lease-fenced watcher sessions (shared code).
+	sessionRegistry
+
+	ctx context.Context
 
 	triggerLocksLock sync.Mutex
 	triggerLocks     map[string]*sync.Mutex
+
+	// objectMutexes serializes same-process dispatch/drain callers per watched
+	// object ahead of the durable per-object Lease.
+	objectMutexes keyedMutex
 
 	deliveryGateRegistry
 }
@@ -172,55 +188,14 @@ func (r *PiTriggerReconciler) triggerLock(triggerRefName string) *sync.Mutex {
 	return mu
 }
 
-func (r *PiTriggerReconciler) stopRunningTrigger(triggerRefName string) {
-	r.runningTriggersLock.Lock()
-	stopFn := r.detachRunningTriggerLocked(triggerRefName)
-	r.runningTriggersLock.Unlock()
-
-	if stopFn != nil {
-		stopFn()
-	}
-}
-
-func (r *PiTriggerReconciler) detachRunningTriggerLocked(triggerRefName string) func() {
-	// Prefer an explicit running trigger cancel function; fall back to any
-	// session.stop present for this trigger. We intentionally allow a nil
-	// stored cancel to fall through to the session stop (matching prior
-	// behavior).
-	var stopFn func()
-	if cancel, ok := r.runningTriggers[triggerRefName]; ok {
-		stopFn = cancel
-	}
-	if stopFn == nil {
-		if session, ok := r.runningTriggerSessions[triggerRefName]; ok && session != nil {
-			stopFn = session.stop
-		}
-	}
-
-	// Clear any running entries for this trigger.
-	delete(r.runningTriggers, triggerRefName)
-	delete(r.runningTriggerSessions, triggerRefName)
-
-	// Only record a session stop metric if we actually have a stop fn to call.
-	if stopFn != nil {
-		recordControllerSessionStop(metricControllerPiTrigger)
-	}
-
-	// Always unregister the deletion watcher task if present.
-	if r.DeletionWatcher != nil {
-		r.DeletionWatcher.UnregisterTask(triggerRefName)
-	}
-
-	return stopFn
-}
-
 // +kubebuilder:rbac:groups=triggers.harikube.info,resources=pitriggers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=triggers.harikube.info,resources=pitriggers/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=triggers.harikube.info,resources=pitriggers/finalizers,verbs=update
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=create;get;list;watch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=create;delete;get;list;watch;patch;update
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=create;delete;get;list;watch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=create;delete;get;list;watch;patch;update
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;delete;get;list;patch;update
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 
 func (r *PiTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	recordReconcileStart(metricControllerPiTrigger)
@@ -246,15 +221,17 @@ func (r *PiTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, err
 	}
 
-	if done, err := r.preflightReconcile(ctx, logger, triggerRefName, &trigger); done || err != nil {
+	if result, err := r.preflightReconcile(ctx, logger, triggerRefName, &trigger); err != nil {
 		return ctrl.Result{}, err
+	} else if result != nil {
+		return *result, nil
 	}
 
 	// Opt-in per-trigger reconcile lease (spec.lockDuration). It is claimed
 	// before the running session is torn down so a trigger whose lease is held
 	// by another replica keeps its current session instead of going dark until
 	// the requeue fires.
-	annotationLeaseAcquired, annotationLeaseRequeue, err := acquireAnnotationLease(
+	annotationLeaseToken, annotationLeaseRequeue, err := acquireAnnotationLease(
 		ctx,
 		logger,
 		r.Client,
@@ -268,14 +245,14 @@ func (r *PiTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return *annotationLeaseRequeue, nil
 	}
 	triggerSettled := false
-	if annotationLeaseAcquired {
+	if annotationLeaseToken != "" {
 		defer func() {
 			// A failed reconcile keeps the lease so the next attempt (or the
 			// requeue that follows) still observes an exclusive claim.
 			if !triggerSettled {
 				return
 			}
-			_ = releaseAnnotationLease(ctx, logger, r.Client, &trigger)
+			_ = releaseAnnotationLease(ctx, logger, r.Client, &trigger, annotationLeaseToken)
 		}()
 	}
 
@@ -330,10 +307,53 @@ func (r *PiTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	}
 	triggerSettled = true
 
+	if trigger.GetAnnotations()[piTriggerWorkerFinishedRequeueAnnotation] != "" {
+		// A drain request arrived while no session existed here (lost Lease,
+		// restart, failover). Now that this replica owns the session it is the
+		// one allowed to dispatch: reconcile again immediately to drain.
+		return ctrl.Result{Requeue: true}, nil
+	}
+
+	// Durable enqueue and drain request are two writes; a crash between them
+	// (or a stamp acked by a previous owner just before it died) leaves
+	// queued entries with no wake-up. Each new session therefore scans the
+	// authoritative mailbox list once and self-stamps when a backlog exists.
+	backlog, err := r.hasMailboxBacklog(ctx, &trigger)
+	if err != nil {
+		logger.Error(err, "Mailbox backlog scan failed; retrying")
+		return ctrl.Result{Requeue: true}, nil
+	}
+	if backlog {
+		logger.Info("Mailbox backlog found on session start; requesting drain")
+		if err := requestMailboxDrain(ctx, r.Client, piTriggerRecoveryObject(trigger.Namespace, trigger.Name), trigger.UID); err != nil && !apierrors.IsNotFound(err) && !errors.Is(err, errStaleTriggerIncarnation) {
+			logger.Error(err, "Mailbox drain request failed; retrying")
+			return ctrl.Result{Requeue: true}, nil
+		}
+	}
+
 	return ctrl.Result{}, nil
 }
 
-func (r *PiTriggerReconciler) preflightReconcile(ctx context.Context, logger logr.Logger, triggerRefName string, trigger *triggersv1.PiTrigger) (bool, error) {
+// hasMailboxBacklog reports whether any mailbox owned by this trigger
+// incarnation currently holds queued entries. It reads through the
+// authoritative reader so a freshly written entry is never missed.
+func (r *PiTriggerReconciler) hasMailboxBacklog(ctx context.Context, trigger *triggersv1.PiTrigger) (bool, error) {
+	if !objectSerializationEnabledFor(&trigger.Spec.TriggerSpec) {
+		return false, nil
+	}
+	mailboxes, err := listOwnedMailboxes(ctx, r.authoritativeReader(), trigger)
+	if err != nil {
+		return false, err
+	}
+	for i := range mailboxes {
+		if len(mailboxes[i].Data) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (r *PiTriggerReconciler) preflightReconcile(ctx context.Context, logger logr.Logger, triggerRefName string, trigger *triggersv1.PiTrigger) (*ctrl.Result, error) {
 	if trigger.DeletionTimestamp != nil || !trigger.DeletionTimestamp.IsZero() {
 		logger.Info("Trigger deleted")
 		// Prefer owner-lease timeout handling if an owner Lease reference exists
@@ -358,7 +378,7 @@ func (r *PiTriggerReconciler) preflightReconcile(ctx context.Context, logger log
 		r.stopRunningTrigger(triggerRefName)
 		r.remove(triggerRefName)
 		sharedPiTriggerJobCounterRegistry.remove(triggerRefName)
-		return true, nil
+		return &ctrl.Result{}, nil
 	}
 
 	// If the trigger is not yet being deleted but its session timeout has already elapsed,
@@ -373,13 +393,15 @@ func (r *PiTriggerReconciler) preflightReconcile(ctx context.Context, logger log
 		}
 		deleteCtx, deleteCancel := context.WithTimeout(ctx, 10*time.Second)
 		defer deleteCancel()
-		if err := r.Delete(deleteCtx, trigger); err != nil && !apierrors.IsNotFound(err) {
+		if deleted, err := deleteTriggerIncarnation(deleteCtx, r.Client, trigger); err != nil {
 			logger.Error(err, "Timed out trigger deletion failed")
+		} else if !deleted {
+			logger.V(1).Info("Timed out trigger was replaced or removed before deletion; skipping", "uid", trigger.UID)
 		}
 		r.stopRunningTrigger(triggerRefName)
 		r.remove(triggerRefName)
 		sharedPiTriggerJobCounterRegistry.remove(triggerRefName)
-		return true, nil
+		return &ctrl.Result{}, nil
 	}
 
 	if r.PartitionController != nil {
@@ -391,26 +413,116 @@ func (r *PiTriggerReconciler) preflightReconcile(ctx context.Context, logger log
 					r.stopRunningTrigger(triggerRefName)
 					r.remove(triggerRefName)
 					sharedPiTriggerJobCounterRegistry.remove(triggerRefName)
-					return true, nil
+					return &ctrl.Result{}, nil
 				}
 			}
 		}
 	}
 	if trigger.Status.Phase == triggersv1.TriggerPhaseRunning {
 		if err := r.clearExpiredAnnotationLease(ctx, logger, trigger); err != nil {
-			return true, err
+			return nil, err
 		}
 		if trigger.Status.LastGeneration == trigger.Generation {
-			return true, nil
+			return r.reconcileSettledRunningTrigger(ctx, logger, triggerRefName, trigger)
 		}
 	}
 	if trigger.Generation == 1 && trigger.Status.LastGeneration == 0 {
 		logger.Info("Trigger created")
-		return false, nil
+		return nil, nil
 	}
 
 	logger.Info("Trigger updated")
-	return false, nil
+	return nil, nil
+}
+
+// reconcileSettledRunningTrigger handles a Running trigger whose generation is
+// already reconciled: it either falls through to session (re)creation when no
+// local watcher session exists, or serves a pending mailbox drain request as
+// the session owner.
+func (r *PiTriggerReconciler) reconcileSettledRunningTrigger(ctx context.Context, logger logr.Logger, triggerRefName string, trigger *triggersv1.PiTrigger) (*ctrl.Result, error) {
+	// A worker Job reaching a terminal state sets the completion-requeue
+	// annotation (see PiTriggerJobReconciler). When present, drain any
+	// events that were queued in per-object mailboxes while their Jobs
+	// were in flight. The annotation is acknowledged with an optimistic
+	// lock so a newer notification is never erased, and a drain that
+	// could not finish (contention, maxJobs, errors) requeues instead
+	// of stranding queued events.
+	//
+	// Draining is reserved for the replica that owns the watcher
+	// session: maxJobs is accounted in-process, so dispatching from a
+	// non-owner would let two replicas each spend the whole budget.
+	sessionCtx, sessionCancel, ok := r.localSessionContext(ctx, triggerRefName)
+	if !ok {
+		// The trigger claims to be Running but no watcher session exists
+		// in this process: the previous session was torn down after a
+		// lost session Lease (or never started because the Lease was
+		// held elsewhere). Fall through and rebuild it; the session
+		// Lease decides whether this replica may do so now, and a
+		// pending drain stamp is picked up right after (see Reconcile).
+		logger.Info("Trigger is Running without a local watcher session; rebuilding session")
+		return nil, nil
+	}
+	defer sessionCancel()
+	if stamp := trigger.GetAnnotations()[piTriggerWorkerFinishedRequeueAnnotation]; stamp != "" {
+		// The drain is bound to the session incarnation: if the Lease is
+		// lost while draining, sessionCtx is cancelled and the drain
+		// stops acquiring object locks and creating Jobs. The stamp is
+		// kept and the replacement owner picks it up.
+		result, err := r.handleWorkerFinishedDrain(sessionCtx, logger, triggerRefName, trigger, stamp)
+		if err != nil {
+			if sessionCtx.Err() != nil && ctx.Err() == nil {
+				logger.Info("Mailbox drain interrupted because the session was lost; leaving drain request for the new owner")
+				return &ctrl.Result{Requeue: true}, nil
+			}
+			return nil, err
+		}
+		if result != nil {
+			return result, nil
+		}
+	}
+	return &ctrl.Result{}, nil
+}
+
+// workerFinishedDrainRetryDelay is how long to wait before retrying a drain
+// pass that left work pending.
+const workerFinishedDrainRetryDelay = 5 * time.Second
+
+// handleWorkerFinishedDrain runs one mailbox drain pass in response to the
+// drain-request annotation whose current value is stamp. The stamp is only
+// acknowledged when nothing is left pending: while work remains (lock held
+// elsewhere, maxJobs reached, transient error) the annotation stays so the
+// scheduled retry — and any reconcile in between — drains again instead of
+// forgetting durable events.
+func (r *PiTriggerReconciler) handleWorkerFinishedDrain(ctx context.Context, logger logr.Logger, triggerRefName string, trigger *triggersv1.PiTrigger, stamp string) (*ctrl.Result, error) {
+	outcome, err := r.drainAllObjectMailboxes(ctx, logger, triggerRefName, trigger)
+	if err != nil {
+		// Keep the annotation so the next reconcile retries the full pass.
+		return nil, err
+	}
+	if outcome.pending {
+		logger.V(1).Info("Mailbox drain left work pending; keeping drain request and requeueing", "retryAfter", workerFinishedDrainRetryDelay.String())
+		return &ctrl.Result{RequeueAfter: workerFinishedDrainRetryDelay}, nil
+	}
+	if err := r.ackWorkerFinishedAnnotation(ctx, trigger, stamp); err != nil {
+		if apierrors.IsNotFound(err) {
+			return &ctrl.Result{}, nil
+		}
+		if apierrors.IsConflict(err) {
+			// A newer notification (or an unrelated update) landed meanwhile;
+			// the watch event for it reconciles again, nothing to do here.
+			logger.V(1).Info("Worker-finished annotation changed concurrently; leaving it for the next reconcile")
+		} else {
+			return nil, fmt.Errorf("acknowledge worker-finished annotation: %w", err)
+		}
+	}
+	return nil, nil
+}
+
+// ackWorkerFinishedAnnotation removes the worker-finished annotation only if
+// the trigger still carries the exact revision we drained for (optimistic
+// lock). A concurrent re-stamp by the Job controller therefore survives.
+func (r *PiTriggerReconciler) ackWorkerFinishedAnnotation(ctx context.Context, trigger *triggersv1.PiTrigger, stamp string) error {
+	return ackDrainRequestAnnotation(ctx, r.Client, trigger, stamp)
 }
 
 // clearExpiredAnnotationLease removes an annotation lease that a previous
@@ -422,96 +534,54 @@ func (r *PiTriggerReconciler) clearExpiredAnnotationLease(ctx context.Context, l
 }
 
 //nolint:gocyclo
-func (r *PiTriggerReconciler) acquireSessionLease(ctx context.Context, logger logr.Logger, triggerRefName string, trigger *triggersv1.PiTrigger) (triggerSessionLease, *ctrl.Result, error) {
-	sessionLease := newTriggerSessionLease("pitrigger", trigger, triggerRefName, trigger.Spec.LockDuration.Duration)
-	leaseResult, err := lease.TryAcquireCoordinationLease(
-		ctx,
-		r.Client,
-		client.ObjectKey{Namespace: sessionLease.namespace, Name: sessionLease.name},
-		sessionLease.holderIdentity,
-		time.Now().UTC(),
-		sessionLease.duration,
-	)
-	if err != nil {
-		logger.Error(err, "Trigger session lease acquisition failed", "lease", sessionLease.name)
-		return triggerSessionLease{}, nil, err
-	}
-	if leaseResult.RequeueAfter > 0 {
-		logger.V(1).Info("Trigger session lease is held by another replica, requeueing", "lease", sessionLease.name, "requeueAfter", leaseResult.RequeueAfter.String())
-		return triggerSessionLease{}, &ctrl.Result{RequeueAfter: leaseResult.RequeueAfter}, nil
-	}
-	return sessionLease, nil, nil
-}
-
-func (r *PiTriggerReconciler) startSessionLeaseRenewer(ctx context.Context, logger logr.Logger, triggerRefName string, session *piTriggerSession) {
-	if session == nil {
-		return
-	}
-	renewEvery := session.sessionLease.duration / 3
-	if renewEvery < time.Second {
-		renewEvery = time.Second
-	}
-	go func() {
-		if session.leaseRenewerDone != nil {
-			defer close(session.leaseRenewerDone)
-		}
-		ticker := time.NewTicker(renewEvery)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-			if ctx.Err() != nil {
-				return
-			}
-
-			renewed, err := lease.RenewCoordinationLease(
-				ctx,
-				r.Client,
-				client.ObjectKey{Namespace: session.sessionLease.namespace, Name: session.sessionLease.name},
-				session.sessionLease.holderIdentity,
-				time.Now().UTC(),
-				session.sessionLease.duration,
-			)
-			if ctx.Err() != nil {
-				return
-			}
-			if err == nil && renewed {
-				continue
-			}
-			if err != nil {
-				logger.Error(err, "Trigger session lease renew failed", "lease", session.sessionLease.name)
-			} else {
-				logger.Info("Trigger session lease lost; stopping watcher session", "lease", session.sessionLease.name)
-			}
-
-			r.runningTriggersLock.Lock()
-			var stopFn func()
-			if currentSession, ok := r.runningTriggerSessions[triggerRefName]; ok && currentSession == session {
-				stopFn = r.detachRunningTriggerLocked(triggerRefName)
-			}
-			r.runningTriggersLock.Unlock()
-			if stopFn != nil {
-				stopFn()
-			}
-			return
-		}
-	}()
-}
-
-//nolint:gocyclo
 func (r *PiTriggerReconciler) createTrigger(reconcileCtx context.Context, reconcileLogger logr.Logger, triggerRefName string, trigger *triggersv1.PiTrigger) (*ctrl.Result, error) {
-	resourceVersion := triggerResourceVersion(trigger.Status.ErrorResourceVersion)
-	if trigger.ResourceVersion != "" && natsort.Compare(resourceVersion, trigger.ResourceVersion) {
-		resourceVersion = trigger.ResourceVersion
+	// Per-stream restart positions. The persisted checkpoints (contiguous
+	// accepted prefix per stream) are authoritative for the same generation.
+	// The legacy single cursor only seeds streams without a checkpoint. When
+	// this incarnation already ran once, it is the max of the error RV, the
+	// trigger's own RV (local watches only — a remote cluster's RVs are
+	// unrelated to it) and the newest Job RV: all safe lower bounds on what
+	// still needs replay. For a fresh first session on a local watch the
+	// trigger's own RV is used directly: the trigger object is created before
+	// any event the user expects, so its RV precedes them and replaying from
+	// it cannot skip. A remote first session has no such anchor — its stream
+	// start stays empty and openWatchStreams anchors on a list RV instead.
+	var resourceVersion string
+	if len(trigger.Status.WatchCheckpoints) > 0 || trigger.Status.ErrorResourceVersion != "" {
+		resourceVersion = triggerResourceVersion(trigger.Status.ErrorResourceVersion)
+		if trigger.Spec.WatcherKubeconfigSecret.Name == "" && trigger.ResourceVersion != "" && natsort.Compare(resourceVersion, trigger.ResourceVersion) {
+			resourceVersion = trigger.ResourceVersion
+		}
+		if latestJobResourceVersion, err := r.latestDispatchedResourceVersion(r.ctx, trigger); err != nil {
+			return nil, err
+		} else if latestJobResourceVersion != "" && natsort.Compare(resourceVersion, latestJobResourceVersion) {
+			resourceVersion = latestJobResourceVersion
+		}
+	} else if trigger.Spec.WatcherKubeconfigSecret.Name == "" {
+		// Fresh first session on a local watch: the trigger object is created
+		// before any event the user expects, so its own RV is a strict lower
+		// bound on those events — replaying from it cannot skip. Remote
+		// watches have no such anchor; their first session lists for one.
+		resourceVersion = triggerResourceVersion(trigger.ResourceVersion)
 	}
-	if latestJobResourceVersion, err := r.latestDispatchedResourceVersion(r.ctx, trigger); err != nil {
+	// The informer cache can lag the checkpoint flusher (10s tick), so resume
+	// positions are re-read through the uncached reader: restarting from a
+	// stale, older checkpoint replays already-accepted events (at-least-once),
+	// while restarting from a heuristic cursor that ran ahead can skip them.
+	lastGeneration := trigger.Status.LastGeneration
+	watchCheckpoints := trigger.Status.WatchCheckpoints
+	latest := &triggersv1.PiTrigger{}
+	if err := r.authoritativeReader().Get(reconcileCtx, client.ObjectKeyFromObject(trigger), latest); err == nil {
+		if latest.UID == trigger.UID {
+			if latest.Status.LastGeneration > lastGeneration {
+				lastGeneration = latest.Status.LastGeneration
+			}
+			watchCheckpoints = latest.Status.WatchCheckpoints
+		}
+	} else if !apierrors.IsNotFound(err) {
 		return nil, err
-	} else if latestJobResourceVersion != "" && natsort.Compare(resourceVersion, latestJobResourceVersion) {
-		resourceVersion = latestJobResourceVersion
 	}
+	restartCheckpoints := restartCheckpointsFor(watchCheckpoints, lastGeneration, trigger.Generation)
 	gvr, gvk := buildTriggerResourceInfo(trigger.Spec.Resource)
 	eventTypes := buildTriggerEventTypes(trigger.Spec.EventType)
 
@@ -528,18 +598,22 @@ func (r *PiTriggerReconciler) createTrigger(reconcileCtx context.Context, reconc
 	if err := validatePiAgentConfigRefs(depFetchCtx, r, trigger.Namespace, trigger.Spec.Agent); err != nil {
 		return nil, err
 	}
+	if err := validateWorkerPolicy(trigger); err != nil {
+		return nil, err
+	}
 
 	concurrency := normalizeConcurrency(trigger.Spec.Concurrency)
 	resourceClient, err := getWatcherResourceClient(depFetchCtx, r, trigger.Namespace, r.DynamicClient.Resource(gvr), trigger.Spec.WatcherKubeconfigSecret, gvr)
 	if err != nil {
 		return nil, err
 	}
-	watchClients := buildWatchClients(resourceClient, trigger.Spec.Namespaces)
+	streamStarts := buildWatchStreamStarts(resourceClient, trigger.Spec.Namespaces, restartCheckpoints, resourceVersion)
 	deliveryGate := r.get(triggerRefName)
 	jobCounter := sharedPiTriggerJobCounterRegistry.get(triggerRefName)
 	maxJobs := int(trigger.Spec.MaxJobs)
 
-	sessionLease, result, err := r.acquireSessionLease(reconcileCtx, reconcileLogger, triggerRefName, trigger)
+	r.ensureSessionRegistry(metricControllerPiTrigger, piTriggerRecoveryObject)
+	sessionLease, result, err := r.acquireSessionLease(reconcileCtx, r.leaseClient(), r.Scheme, reconcileLogger, triggerRefName, trigger, &trigger.Spec.TriggerSpec)
 	if err != nil || result != nil {
 		return result, err
 	}
@@ -553,50 +627,12 @@ func (r *PiTriggerReconciler) createTrigger(reconcileCtx context.Context, reconc
 		ctx, timeoutCancel = context.WithTimeout(sessionCtx, remainingTimeout)
 	}
 
-	var session *piTriggerSession
-	var stopSessionOnce sync.Once
-	stopSession := func() {
-		stopSessionOnce.Do(func() {
-			if timeoutCancel != nil {
-				timeoutCancel()
-			}
-			sessionCancel()
-			if session != nil && session.leaseRenewerDone != nil {
-				select {
-				case <-session.leaseRenewerDone:
-				case <-time.After(2 * time.Second):
-				}
-			}
-			releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer releaseCancel()
-			if err := lease.ReleaseCoordinationLease(
-				releaseCtx,
-				r.Client,
-				client.ObjectKey{Namespace: sessionLease.namespace, Name: sessionLease.name},
-				sessionLease.holderIdentity,
-			); err != nil {
-				reconcileLogger.Error(err, "Trigger session lease release failed", "lease", sessionLease.name)
-			}
-		})
-	}
-
-	session = &piTriggerSession{stop: stopSession, sessionLease: sessionLease, leaseRenewerDone: make(chan struct{})}
-
-	r.runningTriggersLock.Lock()
-	if r.runningTriggers == nil {
-		r.runningTriggers = map[string]func(){}
-	}
-	if r.runningTriggerSessions == nil {
-		r.runningTriggerSessions = map[string]*piTriggerSession{}
-	}
-	r.runningTriggers[triggerRefName] = stopSession
-	r.runningTriggerSessions[triggerRefName] = session
-	r.runningTriggersLock.Unlock()
-	recordControllerSessionStart(metricControllerPiTrigger)
-	r.startSessionLeaseRenewer(ctx, reconcileLogger, triggerRefName, session)
-	if r.DeletionWatcher != nil {
-		r.DeletionWatcher.RegisterTask(triggerRefName, stopSession)
-	}
+	session := r.startSession(ctx, r.leaseClient(), reconcileLogger, triggerRefName, sessionLease, func() {
+		if timeoutCancel != nil {
+			timeoutCancel()
+		}
+		sessionCancel()
+	})
 
 	logger := reconcileLogger.WithValues("trigger", triggerRefName, "grv", gvr.String())
 	triggerKey := client.ObjectKeyFromObject(trigger)
@@ -620,20 +656,14 @@ func (r *PiTriggerReconciler) createTrigger(reconcileCtx context.Context, reconc
 			if err := r.dispatchTriggerSessionTimeoutJob(deleteCtx, triggerRefName, latest); err != nil {
 				logger.Error(err, "Timed out trigger job dispatch failed")
 			}
-			if err := r.Delete(deleteCtx, latest); err != nil && !apierrors.IsNotFound(err) {
+			if deleted, err := deleteTriggerIncarnation(deleteCtx, r.Client, latest); err != nil {
 				logger.Error(err, "Timed out trigger deletion failed")
+			} else if !deleted {
+				logger.V(1).Info("Timed out trigger was replaced or removed before deletion; skipping", "uid", latest.UID)
 			}
 		}
 
-		r.runningTriggersLock.Lock()
-		var stopFn func()
-		if currentSession, ok := r.runningTriggerSessions[triggerRefName]; ok && currentSession == session {
-			stopFn = r.detachRunningTriggerLocked(triggerRefName)
-		}
-		r.runningTriggersLock.Unlock()
-		if stopFn != nil {
-			stopFn()
-		}
+		r.stopSessionIfCurrent(triggerRefName, session)
 	}
 	if sessionTimeout > 0 {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -648,49 +678,25 @@ func (r *PiTriggerReconciler) createTrigger(reconcileCtx context.Context, reconc
 		}()
 	}
 
-	listOpts := buildWatcherListOptions(resourceVersion, trigger.Spec.SendInitialEvents, trigger.Spec.LabelSelector, trigger.Spec.FieldSelector)
-	watchers, err := openWatchers(ctx, watchClients, listOpts)
+	streamLogger := reconcileLogger.WithValues("trigger", triggerRefName, "grv", gvr.String())
+	streams, err := openWatchStreams(ctx, streamLogger, metricControllerPiTrigger, streamStarts, trigger.Spec.SendInitialEvents, trigger.Spec.LabelSelector, trigger.Spec.FieldSelector,
+		historyExpiredReporter(metricControllerPiTrigger, r.Recorder, trigger, triggerRefName))
 	if err != nil {
 		r.stopRunningTrigger(triggerRefName)
 		return nil, err
 	}
+	streamLogger.V(1).Info("Watch streams opened", "checkpoints", describeCheckpoints(streams.checkpoints()))
 
-	lastResourceVersion := atomic.Pointer[string]{}
-	// Initialize with the resourceVersion the watch was opened at so that
-	// reconnects resume from the correct position instead of "0".
-	if resourceVersion != "" {
-		lastResourceVersion.Store(ptr.To(resourceVersion))
-	} else {
-		lastResourceVersion.Store(ptr.To("0"))
+	// Record the recovery floor before the session accepts its first event:
+	// a crash ahead of the first periodic flush must resume from here, not
+	// from a heuristic cursor that can skip accepted-but-unpersisted events.
+	if err := persistInitialWatchCheckpoints(ctx, r.Client, func() checkpointTarget { return piTriggerCheckpointTarget{&triggersv1.PiTrigger{}} }, triggerKey, triggerUID, triggerGeneration, streams); err != nil {
+		streams.stop()
+		r.stopRunningTrigger(triggerRefName)
+		return nil, fmt.Errorf("persist initial watch checkpoints: %w", err)
 	}
 
-	var (
-		watchersMu      sync.Mutex
-		sessionGen      uint64
-		sessionWatchers []watch.Interface
-	)
-	sessionWatchers = watchers
-
-	resumeListOptions := func() metav1.ListOptions {
-		return buildWatcherListOptions(*lastResourceVersion.Load(), false, trigger.Spec.LabelSelector, trigger.Spec.FieldSelector)
-	}
-
-	reconnect := func(expectedGen uint64) error {
-		reopened, err := openWatchers(ctx, watchClients, resumeListOptions())
-		if err != nil {
-			return err
-		}
-
-		watchersMu.Lock()
-		defer watchersMu.Unlock()
-		if sessionGen != expectedGen {
-			stopWatchers(reopened)
-			return nil
-		}
-		sessionWatchers = reopened
-		sessionGen++
-		return nil
-	}
+	go runCheckpointFlusher(ctx, r.Client, streamLogger, session, func() checkpointTarget { return piTriggerCheckpointTarget{&triggersv1.PiTrigger{}} }, triggerKey, triggerUID, triggerGeneration, streams)
 
 	recordRuntimeError := func(errorReason, errorResourceVersion string) {
 		const maxAttempts = 6
@@ -766,180 +772,344 @@ func (r *PiTriggerReconciler) createTrigger(reconcileCtx context.Context, reconc
 
 	logger.Info("Watcher started")
 
-	const (
-		minReconnectBackoff = time.Second
-		maxReconnectBackoff = 30 * time.Second
-	)
-
-	for i := 1; i <= int(concurrency); i++ {
-		recordWatcherGoroutineStart(metricControllerPiTrigger)
-		go func() {
-			defer recordWatcherGoroutineDone(metricControllerPiTrigger)
-			reconnectBackoff := minReconnectBackoff
-			reconnectWatchStream := func(reason string, activeWatchers []watch.Interface, activeGen uint64) bool {
-				stopWatchers(activeWatchers)
-				if ctx.Err() != nil {
-					return false
-				}
-
-				logger.V(1).Info("Watch stream reconnecting", "reason", reason, "gen", activeGen, "lastResourceVersion", *lastResourceVersion.Load())
-				for {
-					if err := reconnect(activeGen); err != nil {
-						logger.Error(err, "Reconnect failed", "reason", reason, "gen", activeGen, "retryAfter", reconnectBackoff.String())
-						if !sleepContext(ctx, reconnectBackoff) {
-							return false
-						}
-						if reconnectBackoff < maxReconnectBackoff {
-							reconnectBackoff *= 2
-							if reconnectBackoff > maxReconnectBackoff {
-								reconnectBackoff = maxReconnectBackoff
-							}
-						}
-						continue
+	// Dispatch pipeline: one reader goroutine owns the watch streams and
+	// performs the cheap, order-sensitive work (bookmarks, filters, metadata).
+	// It hands every accepted event to one of `concurrency` worker goroutines,
+	// chosen by hashing the watched object's identity. Events for the same
+	// object therefore always flow through the same worker, in watch order,
+	// which is what makes per-object FIFO hold even with concurrency > 1.
+	//
+	// With object serialization (the default) the reader persists each event
+	// to the object's mailbox before acknowledging it on the stream, and the
+	// workers only drain mailboxes: a crash between acceptance and Job
+	// creation can never lose the event, and the restart checkpoint is tied to
+	// that durable write rather than to the newest Job that happened to exist.
+	durable := objectSerializationEnabledFor(&trigger.Spec.TriggerSpec)
+	workerQueues := make([]chan piDispatchTask, concurrency)
+	for i := range workerQueues {
+		workerQueues[i] = make(chan piDispatchTask, piDispatchQueueCapacity)
+	}
+	// dispatchDirect is the non-serialized path: one Job per event, no mailbox.
+	dispatchDirect := func(task piDispatchTask) bool {
+		for {
+			slotReserved := false
+			for {
+				reserved, runningJobs, err := jobCounter.reserveSlot(ctx, r.Client, trigger, maxJobs)
+				if err != nil {
+					logger.Error(err, "Pi worker job slot refresh failed, retrying", "name", task.metadata["name"], "namespace", task.metadata["namespace"], "resourceVersion", task.object.GetResourceVersion(), "retryAfter", piTriggerJobSlotRetryDelay.String())
+					if !sleepContext(ctx, piTriggerJobSlotRetryDelay) {
+						return false
 					}
-
-					logger.V(1).Info("Watch stream reconnected", "reason", reason, "gen", activeGen)
-					reconnectBackoff = minReconnectBackoff
-					return true
+					continue
+				}
+				if reserved {
+					slotReserved = true
+					break
+				}
+				logger.V(1).Info("Pi worker event requeued because maxJobs is reached", "name", task.metadata["name"], "namespace", task.metadata["namespace"], "resourceVersion", task.object.GetResourceVersion(), "runningJobs", runningJobs, "maxJobs", maxJobs, "retryAfter", piTriggerJobSlotRetryDelay.String())
+				if !sleepContext(ctx, piTriggerJobSlotRetryDelay) {
+					return false
 				}
 			}
 
+			jobName, rv, err := r.dispatchPiJob(ctx, triggerRefName, trigger, task.event, task.object)
+			if errors.Is(err, errPiTriggerObjectBusy) {
+				// Only reachable when serialization is toggled under a running
+				// session; the event is durably queued, treat as deferred.
+				if slotReserved {
+					jobCounter.releaseReservedSlot()
+				}
+				deliveryGate.recordSuccess()
+				logger.Info("Pi worker event queued for serialized dispatch", "resourceVersion", rv, "eventType", task.event.Type, "name", task.metadata["name"], "namespace", task.metadata["namespace"])
+				task.stream.accept.done(task.object.GetResourceVersion())
+				return true
+			}
+			if err != nil {
+				if slotReserved {
+					jobCounter.releaseReservedSlot()
+				}
+				deliveryGate.recordFailure()
+				emitTriggerCallFailureEvent(r.Recorder, trigger, triggerRefName, "CREATE", "job", task.event.Type, task.metadata, err)
+				recordRuntimeError(fmt.Sprintf("job dispatch failed: %v", err), task.object.GetResourceVersion())
+				retryDelay := deliveryGate.delay()
+				if retryDelay <= 0 {
+					retryDelay = time.Second
+				}
+				logger.Error(err, "Pi worker job dispatch failed, retrying", "name", task.metadata["name"], "namespace", task.metadata["namespace"], "resourceVersion", task.object.GetResourceVersion(), "retryAfter", retryDelay.String())
+				if !sleepContext(ctx, retryDelay) {
+					return false
+				}
+				continue
+			}
+
+			deliveryGate.recordSuccess()
+			logger.Info("Pi worker job dispatched", "job", jobName, "resourceVersion", rv, "eventType", task.event.Type)
+			task.stream.accept.done(task.object.GetResourceVersion())
+			return true
+		}
+	}
+	// drainHinted is the serialized path: the event is already in the mailbox,
+	// drain that object's mailbox (head first, one Job at a time). A Job
+	// already in flight is not pending: its completion stamps a drain request.
+	// Pending outcomes (lock held elsewhere, maxJobs reached) are retried here
+	// for a bounded time, after which the periodic backlog scan takes over so
+	// one object cannot pin a worker forever.
+	drainHinted := func(objectKey string) bool {
+		objectNamespace, objectName := splitMailboxObjectKey(objectKey)
+		pendingSince := time.Time{}
+		for {
+			if delay := deliveryGate.delay(); delay > 0 {
+				recordDeliveryBackoff(kindPiTrigger, triggerRefName)
+				logger.V(1).Info("Delaying job creation due to sustained dispatch failure", "name", objectName, "namespace", objectNamespace, "delay", delay.String(), "consecutiveFailures", deliveryGate.consecutiveFailures())
+				if !sleepContext(ctx, delay) {
+					return false
+				}
+			}
+			dispatched, pending, err := r.drainObjectMailbox(ctx, triggerRefName, trigger, objectNamespace, objectName)
+			if err != nil {
+				if ctx.Err() != nil {
+					return false
+				}
+				deliveryGate.recordFailure()
+				emitTriggerCallFailureEvent(r.Recorder, trigger, triggerRefName, "CREATE", "job", watch.Added, map[string]interface{}{"name": objectName, "namespace": objectNamespace}, err)
+				recordRuntimeError(fmt.Sprintf("job dispatch failed: %v", err), "")
+				retryDelay := deliveryGate.delay()
+				if retryDelay <= 0 {
+					retryDelay = time.Second
+				}
+				logger.Error(err, "Pi worker mailbox drain failed, retrying", "name", objectName, "namespace", objectNamespace, "retryAfter", retryDelay.String())
+				if !sleepContext(ctx, retryDelay) {
+					return false
+				}
+				continue
+			}
+			if dispatched > 0 {
+				deliveryGate.recordSuccess()
+			}
+			if !pending {
+				return true
+			}
+			if pendingSince.IsZero() {
+				pendingSince = time.Now()
+			}
+			if time.Since(pendingSince) > piTriggerPendingRetryBudget {
+				logger.V(1).Info("Pi worker mailbox left pending for the backlog scan", "name", objectName, "namespace", objectNamespace, "dispatched", dispatched)
+				return true
+			}
+			logger.V(1).Info("Pi worker mailbox pending (lock held elsewhere or maxJobs reached), retrying", "name", objectName, "namespace", objectNamespace, "retryAfter", piTriggerJobSlotRetryDelay.String())
+			if !sleepContext(ctx, piTriggerJobSlotRetryDelay) {
+				return false
+			}
+		}
+	}
+	for i := range workerQueues {
+		queue := workerQueues[i]
+		recordWatcherGoroutineStart(metricControllerPiTrigger)
+		go func() {
+			defer recordWatcherGoroutineDone(metricControllerPiTrigger)
 			for {
-				watchersMu.Lock()
-				activeWatchers := sessionWatchers
-				activeGen := sessionGen
-				watchersMu.Unlock()
-
-				_, data, ok := reflect.Select(buildWatcherSelectCases(activeWatchers, ctx.Done()))
-				if !ok {
-					if !reconnectWatchStream("closed", activeWatchers, activeGen) {
+				var task piDispatchTask
+				select {
+				case <-ctx.Done():
+					return
+				case task = <-queue:
+				}
+				if task.objectKey != "" {
+					if !drainHinted(task.objectKey) {
 						return
 					}
-					continue
-				}
-
-				reconnectBackoff = minReconnectBackoff
-				event := data.Interface().(watch.Event)
-				if event.Type == watch.Error {
-					if !reconnectWatchStream("error event", activeWatchers, activeGen) {
-						return
-					}
-					continue
-				} else if event.Object == nil {
-					continue
-				}
-
-				if event.Type == watch.Bookmark {
-					bookmark, ok := event.Object.(*metav1.PartialObjectMetadata)
-					if !ok || bookmark == nil {
-						continue
-					}
-					for {
-						rv := bookmark.GetResourceVersion()
-						lrv := lastResourceVersion.Load()
-						if natsort.Compare(rv, *lrv) {
-							break
-						} else if lastResourceVersion.CompareAndSwap(lrv, &rv) {
-							break
-						}
-					}
-					continue
-				}
-
-				if _, ok := eventTypes[string(event.Type)]; !ok {
-					continue
-				}
-
-				event.Object.GetObjectKind().SetGroupVersionKind(gvk)
-				unstructuredObj, ok := event.Object.(*unstructured.Unstructured)
-				if !ok {
-					logger.Error(fmt.Errorf("event conversion to unstructured failed"), "Skipping malformed watch event", "eventType", event.Type)
-					continue
-				}
-
-				if trigger.Spec.EventFilter != "" {
-					renderedMatch, err := renderTemplateToString(compiledTemplates, filterTemplateName, unstructuredObj.Object)
-					if err != nil {
-						logger.Error(err, "Skipping watch event because event filter evaluation failed", "eventType", event.Type, "resourceVersion", unstructuredObj.GetResourceVersion(), "name", unstructuredObj.GetName(), "namespace", unstructuredObj.GetNamespace())
-						continue
-					}
-					if renderedMatch != trueString {
-						continue
-					}
-				}
-
-				metadata, ok := unstructuredObj.Object["metadata"].(map[string]interface{})
-				if !ok {
-					logger.Error(fmt.Errorf("object metadata is missing or invalid"), "Skipping malformed watch event", "eventType", event.Type, "resourceVersion", unstructuredObj.GetResourceVersion())
 					continue
 				}
 				if delay := deliveryGate.delay(); delay > 0 {
 					recordDeliveryBackoff(kindPiTrigger, triggerRefName)
-					logger.V(1).Info("Delaying job creation due to sustained dispatch failure", "name", metadata["name"], "namespace", metadata["namespace"], "delay", delay.String(), "consecutiveFailures", deliveryGate.consecutiveFailures())
+					logger.V(1).Info("Delaying job creation due to sustained dispatch failure", "name", task.metadata["name"], "namespace", task.metadata["namespace"], "delay", delay.String(), "consecutiveFailures", deliveryGate.consecutiveFailures())
 					if !sleepContext(ctx, delay) {
 						return
 					}
 				}
-
-				for {
-					slotReserved := false
-					for {
-						reserved, runningJobs, err := jobCounter.reserveSlot(ctx, r.Client, trigger, maxJobs)
-						if err != nil {
-							logger.Error(err, "Pi worker job slot refresh failed, retrying", "name", metadata["name"], "namespace", metadata["namespace"], "resourceVersion", unstructuredObj.GetResourceVersion(), "retryAfter", piTriggerJobSlotRetryDelay.String())
-							if !sleepContext(ctx, piTriggerJobSlotRetryDelay) {
-								return
-							}
-							continue
-						}
-						if reserved {
-							slotReserved = true
-							break
-						}
-						logger.V(1).Info("Pi worker event requeued because maxJobs is reached", "name", metadata["name"], "namespace", metadata["namespace"], "resourceVersion", unstructuredObj.GetResourceVersion(), "runningJobs", runningJobs, "maxJobs", maxJobs, "retryAfter", piTriggerJobSlotRetryDelay.String())
-						if !sleepContext(ctx, piTriggerJobSlotRetryDelay) {
-							return
-						}
-					}
-
-					jobName, rv, err := r.dispatchPiJob(ctx, triggerRefName, trigger, event, unstructuredObj)
-					if err != nil {
-						if slotReserved {
-							jobCounter.releaseReservedSlot()
-						}
-						deliveryGate.recordFailure()
-						emitTriggerCallFailureEvent(r.Recorder, trigger, triggerRefName, "CREATE", "job", event.Type, metadata, err)
-						recordRuntimeError(fmt.Sprintf("job dispatch failed: %v", err), unstructuredObj.GetResourceVersion())
-						retryDelay := deliveryGate.delay()
-						if retryDelay <= 0 {
-							retryDelay = time.Second
-						}
-						logger.Error(err, "Pi worker job dispatch failed, retrying", "name", metadata["name"], "namespace", metadata["namespace"], "resourceVersion", unstructuredObj.GetResourceVersion(), "retryAfter", retryDelay.String())
-						if !sleepContext(ctx, retryDelay) {
-							return
-						}
-						continue
-					}
-
-					deliveryGate.recordSuccess()
-					logger.Info("Pi worker job dispatched", "job", jobName, "resourceVersion", rv, "eventType", event.Type)
-					for {
-						lrv := lastResourceVersion.Load()
-						if natsort.Compare(rv, *lrv) {
-							break
-						} else if lastResourceVersion.CompareAndSwap(lrv, &rv) {
-							break
-						}
-					}
-					break
+				if !dispatchDirect(task) {
+					return
 				}
 			}
 		}()
 	}
 
+	// hintObject routes a mailbox key to the worker owning that object.
+	hintObject := func(objectKey string) bool {
+		objectNamespace, objectName := splitMailboxObjectKey(objectKey)
+		select {
+		case <-ctx.Done():
+			return false
+		case workerQueues[dispatchWorkerIndex(objectNamespace, objectName, len(workerQueues))] <- piDispatchTask{objectKey: objectKey}:
+			return true
+		}
+	}
+	if durable {
+		startMailboxBacklogScanner(ctx, logger, metricControllerPiTrigger, r.authoritativeReader(), session, trigger, hintObject)
+	}
+
+	recordWatcherGoroutineStart(metricControllerPiTrigger)
+	go func() {
+		defer recordWatcherGoroutineDone(metricControllerPiTrigger)
+		defer streams.stop()
+		defer func() {
+			if ctx.Err() == nil {
+				logger.Info("Watcher reader stopped")
+			}
+		}()
+
+		for {
+			stream, event, ok := streams.next(ctx)
+			if !ok {
+				return
+			}
+
+			event.Object.GetObjectKind().SetGroupVersionKind(gvk)
+			unstructuredObj, ok := event.Object.(*unstructured.Unstructured)
+			if !ok {
+				logger.Error(fmt.Errorf("event conversion to unstructured failed"), "Skipping malformed watch event", "eventType", event.Type)
+				continue
+			}
+			rv := unstructuredObj.GetResourceVersion()
+			stream.advanceCursor(rv)
+
+			if _, ok := eventTypes[string(event.Type)]; !ok {
+				stream.accept.mark(rv)
+				continue
+			}
+
+			if isControllerInternalObject(unstructuredObj) {
+				// Mailbox ConfigMaps and lock/session Leases are controller
+				// bookkeeping. A trigger that watches ConfigMaps or Leases must
+				// not feed on its own queues and locks, otherwise every
+				// dispatch would produce another event (and another lock).
+				stream.accept.mark(rv)
+				continue
+			}
+
+			if trigger.Spec.EventFilter != "" {
+				renderedMatch, err := renderTemplateToString(compiledTemplates, filterTemplateName, unstructuredObj.Object)
+				if err != nil {
+					logger.Error(err, "Skipping watch event because event filter evaluation failed", "eventType", event.Type, "resourceVersion", rv, "name", unstructuredObj.GetName(), "namespace", unstructuredObj.GetNamespace())
+					stream.accept.mark(rv)
+					continue
+				}
+				if renderedMatch != trueString {
+					stream.accept.mark(rv)
+					continue
+				}
+			}
+
+			metadata, ok := unstructuredObj.Object["metadata"].(map[string]interface{})
+			if !ok {
+				logger.Error(fmt.Errorf("object metadata is missing or invalid"), "Skipping malformed watch event", "eventType", event.Type, "resourceVersion", rv)
+				continue
+			}
+			if rv == "" {
+				logger.Error(errors.New("object metadata.resourceVersion is missing"), "Skipping malformed watch event", "eventType", event.Type, "name", unstructuredObj.GetName(), "namespace", unstructuredObj.GetNamespace())
+				continue
+			}
+			objNS, objName := watchedObjectIdentity(trigger, unstructuredObj.Object)
+
+			if durable {
+				// Persist first, acknowledge second: the mailbox write is the
+				// acceptance point for the stream checkpoint.
+				entry := piTriggerMailboxEntry{EventType: string(event.Type), ResourceVersion: rv, Object: unstructuredObj.Object}
+				if err := enqueueWithBackpressure(ctx, logger, r.leaseClient(), trigger, entry); err != nil {
+					if !errors.Is(err, errMailboxEntryRejected) {
+						return
+					}
+					// Permanent rejection: surface it, checkpoint past the
+					// event and keep the stream alive.
+					reportRejectedMailboxEntry(logger, r.Recorder, trigger, triggerRefName, entry, err)
+					recordRuntimeError(fmt.Sprintf("durable queue write rejected: %v", err), rv)
+					stream.accept.mark(rv)
+					continue
+				}
+				stream.accept.mark(rv)
+				if !hintObject(mailboxObjectKey(objNS, objName)) {
+					return
+				}
+				continue
+			}
+
+			stream.accept.begin(rv)
+			task := piDispatchTask{event: event, object: unstructuredObj, metadata: metadata, stream: stream}
+			select {
+			case <-ctx.Done():
+				return
+			case workerQueues[dispatchWorkerIndex(objNS, objName, len(workerQueues))] <- task:
+			}
+		}
+	}()
+
 	return nil, nil
 }
 
+// piDispatchTask is one accepted watch event on its way to a dispatch worker.
+type piDispatchTask struct {
+	event    watch.Event
+	object   *unstructured.Unstructured
+	metadata map[string]interface{}
+	// stream is the originating watch stream; its acceptance tracker is
+	// advanced once the event turned into a Job (direct mode).
+	stream *watchStream
+	// objectKey, when set, is a mailbox hint instead of an event: the worker
+	// drains that object's mailbox (serialized mode).
+	objectKey string
+}
+
+// piDispatchQueueCapacity bounds each worker's backlog. When a worker falls
+// behind (maxJobs reached, API slowness) the reader blocks on that queue, which
+// applies back-pressure to the watch stream instead of growing memory.
+const piDispatchQueueCapacity = 64
+
+// piTriggerPendingRetryBudget bounds how long a dispatch worker keeps retrying
+// a mailbox whose head cannot be dispatched because the object lock is held
+// elsewhere or maxJobs is reached. Beyond it the periodic backlog scan
+// (mailboxBacklogScanInterval) re-hints the mailbox, so the worker is free for
+// other objects.
+const piTriggerPendingRetryBudget = 2 * time.Minute
+
+// dispatchWorkerIndex routes a watched object to a stable worker so that all
+// events of one object are processed by the same goroutine in arrival order.
+func dispatchWorkerIndex(objectNamespace, objectName string, workers int) int {
+	if workers <= 1 {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(objectNamespace))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(objectName))
+	return int(h.Sum32() % uint32(workers))
+}
+
+// errPiTriggerObjectBusy is a sentinel returned by dispatchPiJob when the event
+// could not be dispatched immediately because another worker Job is in flight
+// for the watched object (or older events are queued ahead of it). The event
+// has been durably queued in the per-object mailbox, so the caller should treat
+// it as a successful (deferred) dispatch and advance its lastResourceVersion.
+var errPiTriggerObjectBusy = errors.New("pi worker dispatch deferred: object busy; event queued")
+
+// objectLockPurposeDispatch/Drain tag the per-object Lease holder so operators
+// can tell which code path is holding a lock.
+const (
+	objectLockPurposeDispatch = "dispatch"
+	objectLockPurposeDrain    = "drain"
+)
+
+// dispatchPiJob delivers one watch event as a worker Job.
+//
+// When object serialization is enabled (the default) dispatch is serialized per
+// watched object: at most one in-flight Job per object and strict
+// resourceVersion order. The critical section (in-flight check + create) is
+// fenced by an in-process mutex and the durable per-object Lease, so neither a
+// concurrent same-pod drain nor a failover replica can start a second Job. If
+// the object is busy, or older events are still queued, the event is appended
+// to the object's mailbox and errPiTriggerObjectBusy is returned; the backlog
+// drains when the running Job terminates.
+//
+// When object serialization is disabled the event is dispatched directly.
 func (r *PiTriggerReconciler) dispatchPiJob(ctx context.Context, triggerRefName string, trigger *triggersv1.PiTrigger, event watch.Event, obj *unstructured.Unstructured) (string, string, error) {
 	rv := obj.GetResourceVersion()
 	if rv == "" {
@@ -962,7 +1132,379 @@ func (r *PiTriggerReconciler) dispatchPiJob(ctx context.Context, triggerRefName 
 		ResourceVersion:  rv,
 	}
 
-	return r.createPiWorkerJob(ctx, triggerRefName, trigger, eventPayload, metadataPayload)
+	if !objectSerializationEnabledFor(&trigger.Spec.TriggerSpec) {
+		jobName, _, err := r.createPiWorkerJob(ctx, triggerRefName, trigger, eventPayload, metadataPayload)
+		return jobName, rv, err
+	}
+
+	objNS, objName := watchedObjectIdentity(trigger, obj.Object)
+	entry := piTriggerMailboxEntry{EventType: string(event.Type), ResourceVersion: rv, Object: obj.Object}
+	// enqueue durably records the event and reports the object as busy; the
+	// job name is always empty because no Job is created on this path.
+	//
+	// Every successful enqueue is followed by an explicit drain request on
+	// the trigger. The Job completion (or lock holder) that we are queuing
+	// behind may already have stamped and been acknowledged before our
+	// enqueue committed, and a lock expiring produces no event at all, so
+	// without this stamp the queued event could have no future wake-up.
+	enqueue := func() (string, error) {
+		if err := enqueueMailboxEvent(ctx, r.leaseClient(), trigger, entry); err != nil {
+			return "", err
+		}
+		if err := requestMailboxDrain(ctx, r.Client, piTriggerRecoveryObject(trigger.Namespace, trigger.Name), trigger.UID); err != nil {
+			return "", err
+		}
+		return rv, errPiTriggerObjectBusy
+	}
+
+	unlock := r.objectMutexes.Lock(objectMutexKey(trigger, objNS, objName))
+	defer unlock()
+
+	holderIdentity := objectLockHolderIdentity(triggerSessionHolderIdentity("pitrigger", triggerRefName), objectLockPurposeDispatch)
+	scope, acquired, err := acquireObjectLockScope(ctx, r.leaseClient(), trigger, objNS, objName, holderIdentity, objectLockDurationFor(&trigger.Spec.TriggerSpec))
+	if err != nil {
+		return "", "", err
+	}
+	if !acquired {
+		// Someone else (a drain or a failover replica) is inside the critical
+		// section. Queue the event; enqueue() stamps the drain request.
+		rv, err := enqueue()
+		return "", rv, err
+	}
+	defer scope.release()
+	// Every side effect below runs under the lock-bounded context so a slow
+	// API server cannot push us past the point where a peer may take over.
+	ctx = scope.ctx
+
+	busy, err := r.hasInFlightObjectJob(ctx, trigger, objNS, objName)
+	if err != nil {
+		return "", "", err
+	}
+	if busy {
+		rv, err := enqueue()
+		return "", rv, err
+	}
+
+	// FIFO: if older events are still queued, this one goes behind them and the
+	// head of the queue is dispatched instead. The caller's reserved MaxJobs
+	// slot is consumed by the head Job, so this is reported as a regular
+	// dispatch (not busy) with the head's Job name.
+	if _, found, err := peekMailboxHead(ctx, r.leaseClient(), trigger, objNS, objName); err != nil {
+		return "", "", err
+	} else if found {
+		if err := enqueueMailboxEvent(ctx, r.leaseClient(), trigger, entry); err != nil {
+			return "", "", err
+		}
+		headJob, created, dispatched, err := r.dispatchMailboxHead(ctx, triggerRefName, trigger, objNS, objName)
+		if err != nil {
+			return "", "", err
+		}
+		if dispatched && created {
+			return headJob, rv, nil
+		}
+		if dispatched {
+			// The head was a replay of a Job that already exists. If that Job
+			// is terminal no completion will ever wake the rest of the queue,
+			// so ask the reconcile to continue draining.
+			if err := requestMailboxDrain(ctx, r.Client, piTriggerRecoveryObject(trigger.Namespace, trigger.Name), trigger.UID); err != nil {
+				return "", "", err
+			}
+		}
+		return "", rv, errPiTriggerObjectBusy
+	}
+
+	jobName, _, err := r.createPiWorkerJob(ctx, triggerRefName, trigger, eventPayload, metadataPayload)
+	return jobName, rv, err
+}
+
+// objectMutexKey identifies a watched object of a trigger for the in-process
+// mutex map.
+func objectMutexKey(trigger *triggersv1.PiTrigger, objectNamespace, objectName string) string {
+	return trigger.Namespace + "/" + trigger.Name + "|" + mailboxObjectKey(objectNamespace, objectName)
+}
+
+// hasInFlightObjectJob reports whether any non-terminal worker Job for this
+// trigger is associated with the given watched object. The Job is the durable
+// in-flight marker; a terminal (Complete/Failed) Job no longer blocks dispatch.
+// jobBelongsToTrigger reports whether job was created by this trigger
+// incarnation. Jobs that carry a UID annotation must match; Jobs without one
+// (created before the annotation existed) are accepted by name only.
+//
+// A Job is accepted when its triggers.harikube.info/trigger-uid annotation
+// matches; Jobs without that annotation (created before it existed) are
+// accepted only when their controller ownerReference points at this trigger
+// UID. A Job that carries neither is a foreign artefact and is rejected. When
+// the trigger itself has no UID (unit tests with hand-built objects) the
+// check is skipped.
+func jobBelongsToTrigger(job *batchv1.Job, trigger *triggersv1.PiTrigger) bool {
+	if trigger.UID == "" {
+		return true
+	}
+	if uid := job.GetAnnotations()[piTriggerUIDAnnotation]; uid != "" {
+		return uid == string(trigger.UID)
+	}
+	if owner := metav1.GetControllerOf(job); owner != nil {
+		return owner.UID == trigger.UID
+	}
+	return false
+}
+
+// errForeignWorkerJob is returned when a worker Job with the expected name
+// exists but was created by a different trigger incarnation.
+var errForeignWorkerJob = errors.New("worker job belongs to another trigger incarnation")
+
+func (r *PiTriggerReconciler) hasInFlightObjectJob(ctx context.Context, trigger *triggersv1.PiTrigger, objectNamespace, objectName string) (bool, error) {
+	jobList := &batchv1.JobList{}
+	if err := r.authoritativeReader().List(ctx, jobList,
+		client.InNamespace(trigger.Namespace),
+		client.MatchingLabels{
+			piTriggerManagedLabel:     "true",
+			piTriggerTriggerNameLabel: trigger.Name,
+		},
+	); err != nil {
+		return false, err
+	}
+	wantKey := mailboxObjectKey(objectNamespace, objectName)
+	for i := range jobList.Items {
+		job := &jobList.Items[i]
+		if job.GetAnnotations()[piTriggerObjectKeyAnnotation] != wantKey {
+			continue
+		}
+		if !jobBelongsToTrigger(job, trigger) {
+			continue
+		}
+		if _, terminal, _ := derivePiJobResult(job); !terminal {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// authoritativeReader returns the uncached reader when configured, otherwise
+// the regular client. Serialization decisions must not be made on stale
+// informer data, so callers inside the object-lock critical section use this.
+func (r *PiTriggerReconciler) authoritativeReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// leaseClient is the client used for every Lease and mailbox operation: writes
+// go to the API server as usual, reads bypass the informer cache.
+func (r *PiTriggerReconciler) leaseClient() client.Client {
+	return newAuthoritativeClient(r.Client, r.APIReader)
+}
+
+// drainOutcome summarizes one pass over the trigger's object mailboxes.
+type drainOutcome struct {
+	// dispatched is the number of worker Jobs created from mailbox heads.
+	dispatched int
+	// pending is true when at least one mailbox still has work that could not
+	// be dispatched now (lock contention, maxJobs reached, transient error).
+	// The caller must schedule another drain instead of waiting for the next
+	// event, which may never come.
+	pending bool
+}
+
+// drainAllObjectMailboxes drains every per-object mailbox owned by this
+// trigger. It is invoked from reconcile when a worker Job completes, so events
+// that were queued behind that Job get dispatched without waiting for a new
+// watch event. Errors on individual mailboxes are logged and reported through
+// drainOutcome.pending; a listing failure is returned as an error.
+func (r *PiTriggerReconciler) drainAllObjectMailboxes(ctx context.Context, logger logr.Logger, triggerRefName string, trigger *triggersv1.PiTrigger) (drainOutcome, error) {
+	outcome := drainOutcome{}
+	if !objectSerializationEnabledFor(&trigger.Spec.TriggerSpec) {
+		return outcome, nil
+	}
+	// Only mailboxes owned by this incarnation are returned: ones left over
+	// from a deleted same-name trigger are garbage-collected by their owner
+	// and must never hand old events to the new trigger.
+	mailboxes, err := listOwnedMailboxes(ctx, r.authoritativeReader(), trigger)
+	if err != nil {
+		return outcome, err
+	}
+	for i := range mailboxes {
+		// The context is bound to the session incarnation (see
+		// preflightReconcile): stop dispatching as soon as ownership is gone.
+		if err := ctx.Err(); err != nil {
+			return outcome, err
+		}
+		objectKey := mailboxes[i].GetAnnotations()[piTriggerMailboxObjectKeyAnnotation]
+		objNS, objName := splitMailboxObjectKey(objectKey)
+		if objName == "" {
+			continue
+		}
+		n, pending, err := r.drainObjectMailbox(ctx, triggerRefName, trigger, objNS, objName)
+		outcome.dispatched += n
+		if err != nil {
+			logger.Error(err, "Failed to drain object mailbox", "object", objectKey)
+			outcome.pending = true
+			continue
+		}
+		if pending {
+			outcome.pending = true
+		}
+		if n > 0 {
+			logger.Info("Drained queued object events", "object", objectKey, "dispatched", n)
+		}
+	}
+	return outcome, nil
+}
+
+// splitMailboxObjectKey splits a stored "namespace/name" object key. A name
+// with no namespace (cluster-scoped) yields an empty namespace.
+func splitMailboxObjectKey(key string) (string, string) {
+	if idx := strings.LastIndex(key, "/"); idx >= 0 {
+		return key[:idx], key[idx+1:]
+	}
+	return "", key
+}
+
+// drainObjectMailbox dispatches at most one queued event for a single watched
+// object: it takes the object lock, verifies no Job is in flight, reserves a
+// MaxJobs slot and creates a Job for the mailbox head. It returns the number
+// of Jobs created (0 or 1) and whether work remains that could not be
+// dispatched right now (lock held elsewhere, maxJobs reached, or the mailbox
+// still has entries behind the one dispatched).
+func (r *PiTriggerReconciler) drainObjectMailbox(ctx context.Context, triggerRefName string, trigger *triggersv1.PiTrigger, objectNamespace, objectName string) (int, bool, error) {
+	unlock := r.objectMutexes.Lock(objectMutexKey(trigger, objectNamespace, objectName))
+	defer unlock()
+
+	holderIdentity := objectLockHolderIdentity(triggerSessionHolderIdentity("pitrigger", triggerRefName), objectLockPurposeDrain)
+	scope, acquired, err := acquireObjectLockScope(ctx, r.leaseClient(), trigger, objectNamespace, objectName, holderIdentity, objectLockDurationFor(&trigger.Spec.TriggerSpec))
+	if err != nil {
+		recordMailboxDrain(kindPiTrigger, triggerRefName, metricResultError)
+		return 0, true, err
+	}
+	if !acquired {
+		// Another holder is inside the critical section for this object; it
+		// will dispatch the head, or we retry on the requeue.
+		recordMailboxLockConflict(kindPiTrigger, triggerRefName)
+		recordMailboxDrain(kindPiTrigger, triggerRefName, metricMailboxDrainBusy)
+		return 0, true, nil
+	}
+	defer scope.release()
+	ctx = scope.ctx
+
+	jobCounter := sharedPiTriggerJobCounterRegistry.get(triggerRefName)
+	slotReserved := false
+	defer func() {
+		if slotReserved {
+			jobCounter.releaseReservedSlot()
+		}
+	}()
+
+	// Loop because a head entry can be a replay whose Job already exists and
+	// is already terminal: popping it must not stop the drain, since no
+	// completion will ever come for it. The loop ends when a Job is created,
+	// a live Job is found in flight, or the mailbox is empty.
+	for {
+		if _, found, err := peekMailboxHead(ctx, r.leaseClient(), trigger, objectNamespace, objectName); err != nil {
+			recordMailboxDrain(kindPiTrigger, triggerRefName, metricResultError)
+			return 0, true, err
+		} else if !found {
+			recordMailboxDrain(kindPiTrigger, triggerRefName, metricMailboxDrainEmpty)
+			return 0, false, nil
+		}
+
+		busy, err := r.hasInFlightObjectJob(ctx, trigger, objectNamespace, objectName)
+		if err != nil {
+			recordMailboxDrain(kindPiTrigger, triggerRefName, metricResultError)
+			return 0, true, err
+		}
+		if busy {
+			// The in-flight Job's completion will trigger the next drain.
+			recordMailboxDrain(kindPiTrigger, triggerRefName, metricMailboxDrainBusy)
+			return 0, false, nil
+		}
+
+		// Honour spec.maxJobs exactly like the watcher path does: the head Job
+		// consumes a slot; if none is free the mailbox stays queued and the
+		// reconcile requeues.
+		if !slotReserved {
+			reserved, _, err := jobCounter.reserveSlot(ctx, r.Client, trigger, int(trigger.Spec.MaxJobs))
+			if err != nil {
+				recordMailboxDrain(kindPiTrigger, triggerRefName, metricResultError)
+				return 0, true, err
+			}
+			if !reserved {
+				recordMailboxDrain(kindPiTrigger, triggerRefName, metricMailboxDrainFull)
+				return 0, true, nil
+			}
+			slotReserved = true
+		}
+
+		_, created, dispatched, err := r.dispatchMailboxHead(ctx, triggerRefName, trigger, objectNamespace, objectName)
+		if err != nil {
+			if created {
+				slotReserved = false // the Job exists and owns the slot
+			}
+			recordMailboxDrain(kindPiTrigger, triggerRefName, metricResultError)
+			return boolToInt(created), true, err
+		}
+		if !dispatched {
+			recordMailboxDrain(kindPiTrigger, triggerRefName, metricMailboxDrainEmpty)
+			return 0, false, nil
+		}
+		if created {
+			// More entries may be queued behind the head; they are dispatched
+			// when this Job completes, so they are not "pending" in the retry
+			// sense.
+			slotReserved = false
+			recordMailboxDrain(kindPiTrigger, triggerRefName, metricMailboxDrainDispatched)
+			return 1, false, nil
+		}
+		// Duplicate of an existing Job: re-check in-flight state on the next
+		// iteration (non-terminal → busy; terminal → continue with next head).
+	}
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// dispatchMailboxHead creates a worker Job for the head mailbox entry and pops
+// it on success. The caller must hold the object lock and have verified no Job
+// is in flight. The head is only dequeued after the Job exists (its RV-stamped
+// name dedups any replay), so a failed create leaves the event queued. It
+// returns the Job name, whether a new Job was created (false when the head was
+// a replay of an existing Job), whether the head was popped, and an error.
+func (r *PiTriggerReconciler) dispatchMailboxHead(ctx context.Context, triggerRefName string, trigger *triggersv1.PiTrigger, objectNamespace, objectName string) (string, bool, bool, error) {
+	head, found, err := peekMailboxHead(ctx, r.leaseClient(), trigger, objectNamespace, objectName)
+	if err != nil {
+		return "", false, false, err
+	}
+	if !found {
+		return "", false, false, nil
+	}
+
+	eventPayload := piTriggerEventInput{
+		TriggerRefName:   triggerRefName,
+		TriggerName:      trigger.Name,
+		TriggerNamespace: trigger.Namespace,
+		EventType:        head.EventType,
+		ResourceVersion:  head.ResourceVersion,
+		Object:           head.Object,
+	}
+	metadataPayload := piTriggerJobMetadata{
+		TriggerRefName:   triggerRefName,
+		TriggerName:      trigger.Name,
+		TriggerNamespace: trigger.Namespace,
+		EventType:        head.EventType,
+		ResourceVersion:  head.ResourceVersion,
+	}
+	jobName, created, err := r.createPiWorkerJob(ctx, triggerRefName, trigger, eventPayload, metadataPayload)
+	if err != nil {
+		return "", false, false, err
+	}
+	if err := dequeueMailboxHead(ctx, r.leaseClient(), trigger, objectNamespace, objectName, head.ResourceVersion); err != nil {
+		return jobName, created, true, err
+	}
+	return jobName, created, true, nil
 }
 
 func (r *PiTriggerReconciler) dispatchTriggerSessionTimeoutJob(ctx context.Context, triggerRefName string, trigger *triggersv1.PiTrigger) error {
@@ -977,7 +1519,7 @@ func (r *PiTriggerReconciler) dispatchTriggerSessionTimeoutJob(ctx context.Conte
 	}
 
 	const timeoutMessage = "trigger session timed out"
-	rv := timedOutTrigger.GetResourceVersion()
+	rv := timeoutPinnedResourceVersion(trigger)
 	if rv == "" {
 		rv = "0"
 	}
@@ -1006,7 +1548,49 @@ func (r *PiTriggerReconciler) dispatchTriggerSessionTimeoutJob(ctx context.Conte
 		metadataPayload,
 		"TIMED_OUT: The trigger session timed out. Use the payload and metadata to handle timeout cleanup for this deleted trigger.",
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	return r.pinTimeoutResourceVersion(ctx, trigger, rv)
+}
+
+// pinTimeoutResourceVersion records the resourceVersion used for the timeout
+// Job on the trigger so subsequent reconciles of the still-terminating
+// trigger dispatch the same Job identity. Best-effort: conflicts and missing
+// objects are ignored because the next reconcile will retry, and a failed
+// stamp never blocks the dispatch that already happened.
+func (r *PiTriggerReconciler) pinTimeoutResourceVersion(ctx context.Context, trigger *triggersv1.PiTrigger, rv string) error {
+	annotations := trigger.GetAnnotations()
+	if strings.TrimSpace(annotations[piTriggerTimeoutResourceVersionAnnotation]) == rv {
+		return nil
+	}
+	latest := &triggersv1.PiTrigger{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: trigger.Namespace, Name: trigger.Name}, latest); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if latest.UID != trigger.UID {
+		return nil
+	}
+	if strings.TrimSpace(latest.GetAnnotations()[piTriggerTimeoutResourceVersionAnnotation]) == rv {
+		return nil
+	}
+	updated := latest.DeepCopy()
+	newAnnotations := updated.GetAnnotations()
+	if newAnnotations == nil {
+		newAnnotations = map[string]string{}
+	}
+	newAnnotations[piTriggerTimeoutResourceVersionAnnotation] = rv
+	updated.SetAnnotations(newAnnotations)
+	if err := r.Patch(ctx, updated, client.MergeFromWithOptions(latest, client.MergeFromWithOptimisticLock{})); err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func (r *PiTriggerReconciler) dispatchOwnerLeaseTimeoutJob(ctx context.Context, triggerRefName string, trigger *triggersv1.PiTrigger) error {
@@ -1021,10 +1605,13 @@ func (r *PiTriggerReconciler) dispatchOwnerLeaseTimeoutJob(ctx context.Context, 
 	}
 
 	timeoutMessage := fmt.Sprintf("owner lease %s timed out", leaseName)
-	rv := trigger.GetResourceVersion()
+	rv := timeoutPinnedResourceVersion(trigger)
 	if rv == "" {
 		rv = "0"
 	}
+	// Owner-lease timeouts use the lease name in the identity, so repeated
+	// reconciles already converge on the same Job; pinning the resourceVersion
+	// keeps the identity stable across annotation-driven RV bumps as well.
 	eventPayload := piTriggerEventInput{
 		TriggerRefName:    triggerRefName,
 		TriggerName:       trigger.Name,
@@ -1055,10 +1642,18 @@ func (r *PiTriggerReconciler) dispatchOwnerLeaseTimeoutJob(ctx context.Context, 
 	return err
 }
 
-func (r *PiTriggerReconciler) createPiWorkerJob(ctx context.Context, triggerRefName string, trigger *triggersv1.PiTrigger, eventPayload piTriggerEventInput, metadataPayload piTriggerJobMetadata, extraPromptSections ...string) (string, string, error) {
+// createPiWorkerJob creates the worker Job for an event. It returns the Job
+// name and whether a new Job was created; false means a Job with the same
+// event identity already existed (benign replay) and nothing was created.
+func (r *PiTriggerReconciler) createPiWorkerJob(ctx context.Context, triggerRefName string, trigger *triggersv1.PiTrigger, eventPayload piTriggerEventInput, metadataPayload piTriggerJobMetadata, extraPromptSections ...string) (string, bool, error) {
 	rv := eventPayload.ResourceVersion
 	if rv == "" {
-		return "", "", errors.New("watched object has no resourceVersion")
+		return "", false, errors.New("watched object has no resourceVersion")
+	}
+	// Defense in depth: the policy was checked at admission, but the Job is
+	// the privileged artefact, so refuse here too if the policy changed.
+	if err := validateWorkerPolicy(trigger); err != nil {
+		return "", false, err
 	}
 	objectName := ""
 	objectNamespace := trigger.Namespace
@@ -1079,11 +1674,24 @@ func (r *PiTriggerReconciler) createPiWorkerJob(ctx context.Context, triggerRefN
 	outputLocation := strings.TrimSpace(trigger.GetAnnotations()[piTriggerOutputLocationAnnotation])
 	traceID := buildPiTriggerTraceID(trigger, eventPayload)
 
+	// The job name is a deterministic hash of the event identity, always
+	// including the watched object's resourceVersion. Including rv makes each
+	// distinct change produce a distinct job name, so a second event on the same
+	// object (even within the same session/round/worker) creates a new job
+	// instead of colliding with the still-running one and being silently
+	// dropped via AlreadyExists. Replays of the same event (same rv) still map
+	// to the same name, so reconnect/relisk duplicates remain idempotently
+	// deduplicated by the AlreadyExists check below.
+	//
+	// The trigger UID is part of the identity so a deleted-and-recreated
+	// trigger never maps its own events onto a Job left behind by the previous
+	// incarnation (which would be taken for a successful delivery and
+	// dequeued without any replacement worker having run).
 	var nameHash string
 	if sessionID != "" && round != "" && workerIndex != "" {
-		nameHash = shortHash(strings.Join([]string{triggerRefName, eventPayload.EventType, objectNamespace, objectName, sessionID, round, workerIndex}, "|"))
+		nameHash = shortHash(strings.Join([]string{triggerRefName, string(trigger.UID), eventPayload.EventType, objectNamespace, objectName, sessionID, round, workerIndex, rv}, "|"))
 	} else {
-		nameHash = shortHash(strings.Join([]string{triggerRefName, eventPayload.EventType, objectNamespace, objectName, rv}, "|"))
+		nameHash = shortHash(strings.Join([]string{triggerRefName, string(trigger.UID), eventPayload.EventType, objectNamespace, objectName, rv}, "|"))
 	}
 	jobName := buildPiTriggerResourceName(trigger.Name, nameHash, "job")
 	if eventPayload.Message != "" {
@@ -1103,11 +1711,11 @@ func (r *PiTriggerReconciler) createPiWorkerJob(ctx context.Context, triggerRefN
 
 	inputBase64, err := buildPiTriggerRuntimeInputEnvValue(eventPayload, metadataPayload)
 	if err != nil {
-		return "", "", err
+		return "", false, err
 	}
 	subAgentDefaultsBase64, err := buildPiTriggerSubAgentDefaultsEnvValue(trigger.Namespace, traceID, trigger.Spec.Agent)
 	if err != nil {
-		return "", "", err
+		return "", false, err
 	}
 
 	// build prompt (no error path)
@@ -1117,17 +1725,82 @@ func (r *PiTriggerReconciler) createPiWorkerJob(ctx context.Context, triggerRefN
 	ttlSecondsAfterFinished := resolvePiTriggerTTLSecondsAfterFinished(trigger.Spec.Agent)
 
 	jobLabels, podLabels, jobAnnotations := buildPiWorkerLabelsAndAnnotations(trigger, traceID, sessionID, round, workerIndex, eventPayload.EventType, rv, sessionSecretName, outputLocation)
+	// Stamp the watched object's identity so the in-flight check and the
+	// completion-driven drain can correlate this Job back to its object.
+	jobAnnotations[piTriggerObjectKeyAnnotation] = mailboxObjectKey(objectNamespace, objectName)
+	if trigger.UID != "" {
+		jobAnnotations[piTriggerUIDAnnotation] = string(trigger.UID)
+	}
 
 	job := assemblePiWorkerJob(trigger, jobName, jobLabels, podLabels, jobAnnotations, workerArgs, buildPiTriggerWorkerEnv(trigger.Spec.Agent.Env, inputBase64, subAgentDefaultsBase64), activeDeadlineSeconds, ttlSecondsAfterFinished)
 
 	if err := r.setPiTriggerChildOwnerReference(ctx, trigger, job); err != nil {
-		return "", "", err
+		return "", false, err
 	}
-	if err := r.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
-		return "", "", err
+	created := true
+	if err := r.Create(ctx, job); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return "", false, err
+		}
+		created = false
+		// A job already exists for this exact event identity (same object and
+		// resourceVersion). This happens only when the same event is replayed
+		// (e.g. a watch reconnect resumes from a stale resourceVersion), so it is
+		// a benign idempotent duplicate rather than a lost trigger. Because the
+		// job name now embeds the resourceVersion, a genuinely new change always
+		// yields a distinct name and never lands here. Surface the duplicate so
+		// it is observable instead of silent.
+		//
+		// Before accepting the duplicate as "already delivered", verify the
+		// existing Job really was created by this trigger incarnation: the name
+		// embeds the UID, but a defensive check against the authoritative
+		// reader costs one GET and turns any residual collision into a hard
+		// error instead of a silently dropped event.
+		existing := &batchv1.Job{}
+		if getErr := r.authoritativeReader().Get(ctx, client.ObjectKey{Namespace: job.Namespace, Name: job.Name}, existing); getErr != nil {
+			if apierrors.IsNotFound(getErr) {
+				// The Job with this identity was garbage-collected (e.g.
+				// ttlSecondsAfterFinished) before we could confirm delivery.
+				// The event was never actually processed, so treat this as a
+				// lost delivery and re-create the Job rather than accepting the
+				// duplicate. This prevents silent event loss when a terminating
+				// trigger (finalizer-held) outlives its timeout Job.
+				if r.Recorder != nil {
+					r.Recorder.Eventf(
+						trigger,
+						corev1.EventTypeNormal,
+						triggerEventReasonJobRecreated,
+						"Pi worker job was garbage-collected before delivery; re-creating: job=%s eventType=%s resourceVersion=%s",
+						jobName,
+						eventPayload.EventType,
+						rv,
+					)
+				}
+				created = true
+				if createErr := r.Create(ctx, job); createErr != nil {
+					return "", false, fmt.Errorf("re-create garbage-collected worker job %s: %w", job.Name, createErr)
+				}
+			} else {
+				return "", false, fmt.Errorf("verify existing worker job %s: %w", job.Name, getErr)
+			}
+		} else if !jobBelongsToTrigger(existing, trigger) {
+			return "", false, fmt.Errorf("%w: job %s is owned by trigger uid %q, want %q", errForeignWorkerJob, job.Name, existing.Annotations[piTriggerUIDAnnotation], trigger.UID)
+		} else {
+			if r.Recorder != nil {
+				r.Recorder.Eventf(
+					trigger,
+					corev1.EventTypeNormal,
+					triggerEventReasonJobDuplicate,
+					"Pi worker job already exists for event; skipping duplicate dispatch: job=%s eventType=%s resourceVersion=%s",
+					jobName,
+					eventPayload.EventType,
+					rv,
+				)
+			}
+		}
 	}
 
-	return jobName, rv, nil
+	return jobName, created, nil
 }
 
 // derivePiTriggerSessionIdentity extracts session identity labels with fallback to parsing the trigger name
@@ -1335,12 +2008,29 @@ func (r *PiTriggerReconciler) expiredOwnerLeaseName(ctx context.Context, trigger
 			}
 			return "", false, err
 		}
-		if leaseTimedOut(ownerLease, now) {
+		if lease.OwnerLeaseExpired(ownerLease, now) {
 			return owner.Name, true, nil
 		}
 	}
 
 	return "", false, nil
+}
+
+// timeoutPinnedResourceVersion returns the resourceVersion to use for a
+// session/owner-lease timeout event. The trigger's live resourceVersion bumps
+// every time a terminal worker Job stamps requeue annotations onto it, so
+// using it for a timeout Job that may be re-dispatched on each reconcile of
+// a finalizer-held terminating trigger would produce an unbounded stream of
+// uniquely named Jobs. Instead the identity is pinned to the resourceVersion
+// captured when the timeout was first detected (recorded on the trigger by
+// the dispatch annotation below), falling back to the live resourceVersion
+// only for the very first dispatch.
+func timeoutPinnedResourceVersion(trigger *triggersv1.PiTrigger) string {
+	annotations := trigger.GetAnnotations()
+	if pinned := strings.TrimSpace(annotations[piTriggerTimeoutResourceVersionAnnotation]); pinned != "" {
+		return pinned
+	}
+	return trigger.GetResourceVersion()
 }
 
 func buildPiTriggerTimeoutMessage(baseMessage, triggerRefName, resourceVersion, jobName string) string {
@@ -1549,7 +2239,13 @@ func (r *PiTriggerReconciler) latestDispatchedResourceVersion(ctx context.Contex
 	}
 
 	latest := ""
-	for _, job := range jobList.Items {
+	for i := range jobList.Items {
+		job := &jobList.Items[i]
+		if !jobBelongsToTrigger(job, trigger) {
+			// A replacement trigger must not resume from where a previous
+			// same-name incarnation left off.
+			continue
+		}
 		rv := job.Annotations[piTriggerResourceVersionAnnotation]
 		if rv == "" {
 			continue
@@ -1669,10 +2365,7 @@ func (r *PiTriggerReconciler) WatchInit(ctx context.Context) error {
 			sharedPiTriggerJobCounterRegistry.remove(refName)
 			continue
 		}
-		r.runningTriggersLock.Lock()
-		_, alreadyRunning := r.runningTriggers[refName]
-		r.runningTriggersLock.Unlock()
-		if alreadyRunning {
+		if r.hasLocalSession(refName) {
 			continue
 		}
 		triggerMu := r.triggerLock(refName)
@@ -1680,20 +2373,19 @@ func (r *PiTriggerReconciler) WatchInit(ctx context.Context) error {
 		initResult, initErr := r.createTrigger(ctx, logf.FromContext(ctx).WithValues("controller", "pitrigger", "name", refName), refName, &trigger)
 		triggerMu.Unlock()
 		if initErr != nil {
-			r.runningTriggersLock.Lock()
-			stopFns := make([]func(), 0, len(r.runningTriggers))
-			for runningRef := range r.runningTriggers {
-				if stopFn := r.detachRunningTriggerLocked(runningRef); stopFn != nil {
-					stopFns = append(stopFns, stopFn)
-				}
-			}
-			r.runningTriggersLock.Unlock()
-			for _, stopFn := range stopFns {
-				stopFn()
-			}
+			r.stopAll()
 			return initErr
 		}
 		if initResult != nil {
+			// The session did not start (e.g. the coordination Lease is held by
+			// a peer or acquisition conflicted). Do not rely solely on
+			// RequeueAfter: this resync bypasses the reconcile work queue, so a
+			// dropped requeue here would leave a quiet trigger unwatched until
+			// the next partition refresh. Re-notify through the recovery source
+			// so the trigger is reconciled (and retried) promptly.
+			if r.newRecoveryObject != nil {
+				r.recovery.notify(logf.FromContext(ctx), r.newRecoveryObject(trigger.Namespace, trigger.Name))
+			}
 			continue
 		}
 	}
@@ -1704,9 +2396,7 @@ func (r *PiTriggerReconciler) WatchInit(ctx context.Context) error {
 func (r *PiTriggerReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, maxConcurrentReconciles int, wg *sync.WaitGroup) error {
 	r.ctx = ctx
 	r.Recorder = mgr.GetEventRecorderFor("pitrigger-controller")
-	r.runningTriggersLock = sync.Mutex{}
-	r.runningTriggers = map[string]func(){}
-	r.runningTriggerSessions = map[string]*piTriggerSession{}
+	r.initSessionRegistry(metricControllerPiTrigger, piTriggerRecoveryObject)
 	r.triggerLocksLock = sync.Mutex{}
 	r.triggerLocks = map[string]*sync.Mutex{}
 	r.init()
@@ -1716,6 +2406,7 @@ func (r *PiTriggerReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Man
 	if r.PartitionController == nil {
 		r.PartitionController = partition.NewSingleWorkerController()
 	}
+	r.partitionController = r.PartitionController
 	if informer, err := mgr.GetCache().GetInformer(ctx, &triggersv1.PiTrigger{}); err != nil {
 		return err
 	} else if err := r.DeletionWatcher.Start(ctx, informer); err != nil {
@@ -1738,39 +2429,12 @@ func (r *PiTriggerReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Man
 		<-ctx.Done()
 		r.clear()
 		sharedPiTriggerJobCounterRegistry.clear()
-		r.runningTriggersLock.Lock()
-		stopFns := make([]func(), 0, len(r.runningTriggers))
-		for refName := range r.runningTriggers {
-			if stopFn := r.detachRunningTriggerLocked(refName); stopFn != nil {
-				stopFns = append(stopFns, stopFn)
-			}
-		}
-		r.runningTriggersLock.Unlock()
-		for _, stopFn := range stopFns {
-			stopFn()
-		}
-
-		drainStart := time.Now()
-		for {
-			r.runningTriggersLock.Lock()
-			running := len(r.runningTriggers)
-			r.runningTriggersLock.Unlock()
-			if running == 0 {
-				return
-			}
-			if time.Since(drainStart) >= 30*time.Second {
-				r.runningTriggersLock.Lock()
-				r.runningTriggers = map[string]func(){}
-				r.runningTriggerSessions = map[string]*piTriggerSession{}
-				r.runningTriggersLock.Unlock()
-				return
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
+		r.shutdown()
 	}()
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&triggersv1.PiTrigger{}).
+		WatchesRawSource(r.recovery.source()).
 		Named("pitrigger").
 		WithOptions(controller.Options{
 			NeedLeaderElection:      ptr.To(true),

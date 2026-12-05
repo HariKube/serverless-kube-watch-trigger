@@ -14,11 +14,26 @@ namePrefix: serverless-kube-watch-trigger-
 #  pairs:
 #    someName: someValue
 
+# Name-reference rules kustomize does not know about natively.
+configurations:
+- kustomizeconfig/namereference.yaml
+# Note: this kustomize version does not know that MutatingAdmissionPolicy and
+# its Binding are cluster-scoped and stamps `metadata.namespace` onto them. The
+# API server ignores it for cluster-scoped kinds; it is harmless but shows up
+# as noise in `kubectl diff`.
+
 resources:
 - ../crd
 - ../rbac
 - ../manager
-- distribution_mutating_policy.yaml
+# [DISTRIBUTION] Optional: the CEL MutatingAdmissionPolicy that defaults the
+# triggers.harikube.info/distribution label on HTTPTrigger/PiTrigger objects
+# (Kubernetes v1.36+). Not deployed by default: distributed (leaderless) mode
+# requires every trigger to carry the label, so either enable this policy, set
+# the label explicitly on each trigger, or use the MutatingWebhookConfiguration
+# from docs/admission-webhook-setup.md. See README "Supported Kubernetes
+# versions" and "How the distribution labeler works".
+#- distribution_mutating_policy.yaml
 # [WEBHOOK] To enable webhook, uncomment all the sections with [WEBHOOK] prefix including the one in
 # crd/kustomization.yaml
 #- ../webhook

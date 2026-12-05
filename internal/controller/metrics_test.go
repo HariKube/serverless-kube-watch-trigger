@@ -92,7 +92,7 @@ func TestPiTriggerRunningJobsMetricTracksCounterLifecycle(t *testing.T) {
 	}
 
 	counter.running = 1
-	counter.releaseTerminalJob(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{UID: ktypes.UID("job-1")}})
+	counter.releaseTerminalJob(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{UID: ktypes.UID("job-1")}}, trigger)
 	if got := testutil.ToFloat64(piTriggerRunningJobs.WithLabelValues("default/pi")); got != 0 {
 		t.Fatalf("expected terminal job release to update gauge to 0, got %v", got)
 	}

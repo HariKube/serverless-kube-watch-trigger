@@ -1,0 +1,12 @@
+# Teaches kustomize that MutatingAdmissionPolicyBinding.spec.policyName refers
+# to a MutatingAdmissionPolicy by name, so the namePrefix applied to the policy
+# is also applied to the binding's reference. Without this the rendered binding
+# points at an unprefixed (non-existent) policy and distributed mode silently
+# runs without distribution labels.
+nameReference:
+- kind: MutatingAdmissionPolicy
+  group: admissionregistration.k8s.io
+  fieldSpecs:
+  - kind: MutatingAdmissionPolicyBinding
+    group: admissionregistration.k8s.io
+    path: spec/policyName

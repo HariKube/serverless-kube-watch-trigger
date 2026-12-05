@@ -84,6 +84,7 @@ func main() {
 	var enableHTTP2 bool
 	var partitionRefreshPeriod time.Duration
 	var tlsOpts []func(*tls.Config)
+	leaseCfg := controller.DefaultLeaseConfig()
 	flag.StringVar(&namespace, "namespace", "", "The namespace the operator reacts on trigger events.")
 	flag.StringVar(&labelSelectors, "label-selectors", "", "The label selectors the operator reacts on trigger events.")
 	flag.StringVar(&fieldSelectors, "field-selectors", "", "The field selectors the operator reacts on trigger events.")
@@ -95,10 +96,10 @@ func main() {
 		"enable-leader-election",
 		true,
 		"Enable leader election for controller manager. "+
-			"When true, the elected leader runs single-worker mode; when false, all replicas "+
-			"participate in distributed partition mode.",
+			"When true (the default), the elected leader runs single-worker mode; when false, "+
+			"all replicas participate in distributed partition mode.",
 	)
-	flag.BoolVar(&enableLeaderElection, "leader-elect", true,
+	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Deprecated alias for --enable-leader-election.")
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", 1,
 		"The default maximum number of concurrent Reconciles which can be run by each controller. "+
@@ -123,11 +124,36 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.BoolVar(&leaseCfg.ObjectSerialization, "object-serialization", leaseCfg.ObjectSerialization,
+		"Default for spec.lease.objectSerialization: serialize side effects per watched object (PiTrigger: one in-flight "+
+			"Job per object; HTTPTrigger: durable mailbox delivery, one call per object at a time; resourceVersion order). "+
+			"Disabling allows concurrent Jobs/calls for the same object and makes HTTP delivery in-memory only.")
+	flag.DurationVar(&leaseCfg.Duration, "lease-duration", leaseCfg.Duration,
+		"Default TTL for session leases and per-object locks when a trigger sets neither spec.lease.duration nor "+
+			"spec.lockDuration. Bounds how long a crashed replica blocks failover.")
+	workerPolicy := controller.WorkerPolicy{
+		ControllerNamespace:      os.Getenv("POD_NAMESPACE"),
+		ControllerServiceAccount: os.Getenv("POD_SERVICE_ACCOUNT"),
+	}
+	var workerSAAllowlist, workerImageAllowlist string
+	flag.StringVar(&workerPolicy.ControllerServiceAccount, "controller-service-account",
+		workerPolicy.ControllerServiceAccount,
+		"The controller's own ServiceAccount (default: $POD_SERVICE_ACCOUNT). "+
+			"PiTrigger worker Jobs are never allowed to run as it.")
+	flag.StringVar(&workerSAAllowlist, "worker-service-account-allowlist", "",
+		"Comma-separated ServiceAccounts PiTrigger worker Jobs may run as (\"name\" or \"namespace/name\"). "+
+			"Empty allows any ServiceAccount except the controller's.")
+	flag.StringVar(&workerImageAllowlist, "worker-image-allowlist", "",
+		"Comma-separated image prefixes PiTrigger worker Jobs may use. Empty allows any image.")
 	opts := zap.Options{
 		Development: true,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
+	workerPolicy.ServiceAccountAllowlist = []string{workerSAAllowlist}
+	workerPolicy.ImageAllowlist = []string{workerImageAllowlist}
+	controller.ConfigureWorkerPolicy(workerPolicy)
+	controller.ConfigureLeases(leaseCfg)
 
 	if httpTriggerMaxConcurrentReconciles < 0 {
 		httpTriggerMaxConcurrentReconciles = maxConcurrentReconciles
@@ -320,6 +346,7 @@ func main() {
 
 	httpReconciler := &controller.HTTPTriggerReconciler{
 		Client:              mgr.GetClient(),
+		APIReader:           mgr.GetAPIReader(),
 		Scheme:              mgr.GetScheme(),
 		DynamicClient:       dynamicKubeClient,
 		PartitionController: partitionController,
@@ -335,6 +362,7 @@ func main() {
 
 	piReconciler := &controller.PiTriggerReconciler{
 		Client:              mgr.GetClient(),
+		APIReader:           mgr.GetAPIReader(),
 		Scheme:              mgr.GetScheme(),
 		DynamicClient:       dynamicKubeClient,
 		PartitionController: partitionController,

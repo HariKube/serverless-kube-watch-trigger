@@ -33,11 +33,22 @@ func sleepContext(ctx context.Context, d time.Duration) {
 	}
 }
 
+// TryAcquireResult is the outcome of TryAcquireLease.
 type TryAcquireResult struct {
 	Acquired     bool
 	Conflict     bool
 	RequeueAfter time.Duration
+	// Token identifies this acquisition (the annotation value written). Pass
+	// it to ReleaseLease so a reconcile that outlived its TTL can never clear
+	// a replacement holder's lock.
+	Token string
 }
+
+// tokenLayout is the annotation value format. Nanosecond precision keeps two
+// acquisitions on the same object distinguishable even within one second.
+// Parsing uses time.RFC3339, which accepts both second and sub-second forms, so
+// values written by older versions remain valid.
+const tokenLayout = time.RFC3339Nano
 
 func ResolveDuration(override, fallback time.Duration) time.Duration {
 	if override > 0 {
@@ -87,7 +98,8 @@ func TryAcquireLease(
 
 		patched := latest.DeepCopyObject().(client.Object)
 		annotations := copyAnnotations(latest.GetAnnotations())
-		annotations[AnnotationKey] = now.UTC().Format(time.RFC3339)
+		token := now.UTC().Format(tokenLayout)
+		annotations[AnnotationKey] = token
 		patched.SetAnnotations(annotations)
 
 		patch := client.MergeFromWithOptions(
@@ -107,16 +119,46 @@ func TryAcquireLease(
 		obj.SetAnnotations(patched.GetAnnotations())
 		obj.SetResourceVersion(patched.GetResourceVersion())
 
-		return TryAcquireResult{Acquired: true}, nil
+		return TryAcquireResult{Acquired: true, Token: token}, nil
 	}
 
 	return TryAcquireResult{Conflict: true}, nil
 }
 
-// ClearLease releases the annotation lease held on obj. Like TryAcquireLease it
-// retries optimistic-lock conflicts caused by reading through a possibly stale
-// cache instead of surfacing them as errors.
-func ClearLease(ctx context.Context, cl client.Client, obj client.Object) error {
+// ReleaseLease hands back the acquisition identified by token. It is a no-op
+// (nil error) when the annotation is absent or carries a different token: in
+// that case the caller's claim already expired and another replica acquired
+// the lock, which must not be cleared from under it. An empty token never
+// matches, so a caller without a token cannot release anything.
+func ReleaseLease(ctx context.Context, cl client.Client, obj client.Object, token string) error {
+	if token == "" {
+		return nil
+	}
+	return clearLease(ctx, cl, obj, func(current string, _ time.Time) bool { return current == token })
+}
+
+// ClearExpiredLease removes a lock left behind by a reconcile that never
+// released it. The decision is made on the freshly read object, not on the
+// caller's copy, so a lock that was re-acquired meanwhile (and is therefore
+// live again) is kept.
+func ClearExpiredLease(
+	ctx context.Context, cl client.Client, obj client.Object, now time.Time, lockDuration time.Duration,
+) error {
+	lockDuration = NormalizeDuration(lockDuration)
+	return clearLease(ctx, cl, obj, func(_ string, lockedAt time.Time) bool {
+		// A malformed value never counts as a live lock (TryAcquireLease
+		// overwrites it), so clearing it is safe housekeeping.
+		return lockedAt.IsZero() || now.UTC().Sub(lockedAt.UTC()) >= lockDuration
+	})
+}
+
+// clearLease removes the lock annotation when shouldClear approves the value
+// currently stored on the object. Like TryAcquireLease it retries
+// optimistic-lock conflicts caused by reading through a possibly stale cache
+// instead of surfacing them as errors.
+func clearLease(
+	ctx context.Context, cl client.Client, obj client.Object, shouldClear func(current string, lockedAt time.Time) bool,
+) error {
 	for attempt := 0; attempt < leasePatchAttempts; attempt++ {
 		latest := obj.DeepCopyObject().(client.Object)
 		if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
@@ -130,7 +172,11 @@ func ClearLease(ctx context.Context, cl client.Client, obj client.Object) error 
 		if len(annotations) == 0 {
 			return nil
 		}
-		if _, ok := annotations[AnnotationKey]; !ok {
+		current, ok := annotations[AnnotationKey]
+		if !ok {
+			return nil
+		}
+		if !shouldClear(current, parseLockTimestamp(current)) {
 			return nil
 		}
 
@@ -168,14 +214,22 @@ func ClearLease(ctx context.Context, cl client.Client, obj client.Object) error 
 	return fmt.Errorf("failed to release annotation lease %s/%s after retries", obj.GetNamespace(), obj.GetName())
 }
 
-func activeLeaseRemaining(obj client.Object, now time.Time, lockDuration time.Duration) time.Duration {
-	ts := obj.GetAnnotations()[AnnotationKey]
+// parseLockTimestamp decodes an annotation value; malformed values yield the
+// zero time (treated as "not locked").
+func parseLockTimestamp(ts string) time.Time {
 	if ts == "" {
-		return 0
+		return time.Time{}
 	}
-
 	lockedAt, err := time.Parse(time.RFC3339, ts)
 	if err != nil {
+		return time.Time{}
+	}
+	return lockedAt
+}
+
+func activeLeaseRemaining(obj client.Object, now time.Time, lockDuration time.Duration) time.Duration {
+	lockedAt := parseLockTimestamp(obj.GetAnnotations()[AnnotationKey])
+	if lockedAt.IsZero() {
 		return 0
 	}
 

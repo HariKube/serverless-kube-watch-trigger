@@ -1,6 +1,8 @@
 package v1
 
 import (
+	"time"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -76,6 +78,13 @@ type TriggerSpec struct {
 	// +kubebuilder:validation:Format=duration
 	// LockDuration enables annotation-based reconcile leasing for this trigger when set to a non-zero duration.
 	LockDuration metav1.Duration `json:"lockDuration,omitempty"`
+
+	// +kubebuilder:validation:Optional
+	// Lease tunes the coordination.k8s.io Lease based fencing used by the
+	// controller. When omitted, the session lease is enabled, per-object
+	// serialization (PiTrigger) is enabled and the lease TTL falls back to
+	// lockDuration or the controller default.
+	Lease *LeaseSpec `json:"lease,omitempty"`
 
 	// +kubebuilder:validation:Optional
 	// WatcherKubeconfigSecret references a Secret containing kubeconfig data used by watcher loops to connect to an alternate Kubernetes cluster when present.
@@ -254,7 +263,7 @@ type HMAC struct {
 // Delivery represents the delivery details.
 type Delivery struct {
 	// +kubebuilder:validation:Optional
-	// +kubebuilder:default:='10s'
+	// +kubebuilder:default:="10s"
 	// +kubebuilder:validation:Format=duration
 	// Timeout represents the timeout of the request.
 	Timeout metav1.Duration `json:"timeout,omitempty"`
@@ -296,4 +305,67 @@ type TriggerStatus struct {
 	ErrorReason          string      `json:"errorReason,omitempty"`
 	ErrorResourceVersion string      `json:"errorResourceVersion,omitempty"`
 	LastGeneration       int64       `json:"lastGeneration,omitempty"`
+
+	// WatchCheckpoints records, per watch stream, the newest resourceVersion up
+	// to which every event has been durably accepted (persisted to a mailbox,
+	// turned into a worker Job or delivered). Keys are the watched namespace,
+	// or "*" for a cluster-wide watch. The controller resumes each stream from
+	// its own checkpoint after a restart or failover, so a stream with a lower
+	// resourceVersion is never skipped because another stream advanced further.
+	// Checkpoints are the contiguous accepted prefix, not the newest event seen.
+	// +kubebuilder:validation:Optional
+	WatchCheckpoints map[string]string `json:"watchCheckpoints,omitempty"`
+}
+
+// LeaseSpec controls the coordination.k8s.io Lease based fencing of a trigger.
+//
+// Two kinds of leases exist:
+//
+//   - The session lease fences the watcher session: in leaderless multi-replica
+//     deployments exactly one replica streams events for the trigger at a time.
+//     It is always on for both HTTPTrigger and PiTrigger; only its TTL is
+//     tunable.
+//   - The object lock serializes side effects per watched object. PiTrigger:
+//     at most one worker Job per object is in flight and events are dispatched
+//     in resourceVersion order. HTTPTrigger: events are persisted to a mailbox
+//     before being acknowledged and delivered one at a time per object in
+//     resourceVersion order (durable, at-least-once). Disabling it allows
+//     concurrent Jobs/calls for the same object and makes HTTP delivery
+//     in-memory only.
+type LeaseSpec struct {
+	// +kubebuilder:validation:Optional
+	// ObjectSerialization enables per-object serialization: one worker Job
+	// (PiTrigger) or one HTTP call (HTTPTrigger) per watched object at a time,
+	// queued events persisted in a mailbox and processed in resourceVersion
+	// order. When omitted the controller default applies
+	// (--object-serialization, true unless changed).
+	ObjectSerialization *bool `json:"objectSerialization,omitempty"`
+
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:Format=duration
+	// Duration is the TTL of the session lease and object locks. It bounds how
+	// long a crashed replica blocks failover. Falls back to spec.lockDuration,
+	// then to the controller default (30s).
+	Duration metav1.Duration `json:"duration,omitempty"`
+}
+
+// ObjectSerializationEnabled reports whether per-object dispatch serialization
+// is enabled.
+func (s *TriggerSpec) ObjectSerializationEnabled() bool {
+	if s == nil || s.Lease == nil || s.Lease.ObjectSerialization == nil {
+		return true
+	}
+	return *s.Lease.ObjectSerialization
+}
+
+// LeaseDuration returns the configured lease TTL: spec.lease.duration, else
+// spec.lockDuration, else zero (callers substitute their default).
+func (s *TriggerSpec) LeaseDuration() time.Duration {
+	if s == nil {
+		return 0
+	}
+	if s.Lease != nil && s.Lease.Duration.Duration > 0 {
+		return s.Lease.Duration.Duration
+	}
+	return s.LockDuration.Duration
 }

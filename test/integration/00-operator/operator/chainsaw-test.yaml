@@ -37,6 +37,49 @@ spec:
             sleep $INTERVAL
             ELAPSED=$((ELAPSED + INTERVAL))
           done
+  - name: Switch operator to leaderless mode
+    try:
+    - script:
+        content: |-
+          set -euo pipefail
+          # The default deployment runs single-worker mode with leader election.
+          # Most trigger tests set the distribution label and expect distributed
+          # (leaderless) partition behavior, so switch the operator over now and
+          # leave it running this way for the rest of the suite.
+          kubectl patch deployment serverless-kube-watch-trigger-controller-manager \
+            -n serverless-kube-watch-trigger-system --type=strategic \
+            -p '{"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"manager","args":["--enable-leader-election=false","--health-probe-bind-address=:8081"]}]}}}}'
+          kubectl rollout status deployment/serverless-kube-watch-trigger-controller-manager \
+            -n serverless-kube-watch-trigger-system --timeout=180s
+  - name: Verify partition claims
+    try:
+    - script:
+        content: |-
+          set -euo pipefail
+          # In distributed partition mode every trigger gets a distribution label
+          # (tests set it explicitly), and the reconcile preflight drops triggers
+          # whose partition is not claimed in distribution-partition-map. Assert the
+          # single replica actually claimed partitions so failures here surface as a
+          # clear 'partition claims missing' error instead of downstream webhook
+          # timeouts.
+          TIMEOUT=60
+          INTERVAL=2
+          ELAPSED=0
+          while true; do
+            claims=$(kubectl -n serverless-kube-watch-trigger-system get configmap distribution-partition-map -o jsonpath='{.data}' 2>/dev/null | grep -o 'partition\.item-' | wc -l || true)
+            if [ "${claims}" -gt 0 ]; then
+              echo "Partition claims present: ${claims}"
+              break
+            fi
+            if [ $ELAPSED -ge $TIMEOUT ]; then
+              echo "Timed out waiting for partition claims in distribution-partition-map" >&2
+              kubectl -n serverless-kube-watch-trigger-system get configmap distribution-partition-map -o yaml || true
+              kubectl logs -n serverless-kube-watch-trigger-system -l control-plane=controller-manager --tail=200 || true
+              exit 1
+            fi
+            sleep $INTERVAL
+            ELAPSED=$((ELAPSED + INTERVAL))
+          done
   - name: Configure extra RBAC
     try:
     - apply:

@@ -58,7 +58,9 @@ type PiAgentSpec struct {
 
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default:=true
-	// NoExtensions disables loading ambient pi extensions for the spawned worker Job.
+	// NoExtensions is deprecated and ignored: the controller never passes
+	// --no-extensions because that would also disable the helper extensions it
+	// injects. It is kept for API compatibility only.
 	NoExtensions bool `json:"noExtensions,omitempty"`
 
 	// +kubebuilder:validation:Optional
@@ -119,6 +121,16 @@ type PiTriggerStatus struct {
 	ErrorReason          string      `json:"errorReason,omitempty"`
 	ErrorResourceVersion string      `json:"errorResourceVersion,omitempty"`
 	LastGeneration       int64       `json:"lastGeneration,omitempty"`
+
+	// WatchCheckpoints records, per watch stream, the newest resourceVersion up
+	// to which every event has been durably accepted (persisted to a mailbox,
+	// turned into a worker Job or delivered). Keys are the watched namespace,
+	// or "*" for a cluster-wide watch. The controller resumes each stream from
+	// its own checkpoint after a restart or failover, so a stream with a lower
+	// resourceVersion is never skipped because another stream advanced further.
+	// Checkpoints are the contiguous accepted prefix, not the newest event seen.
+	// +kubebuilder:validation:Optional
+	WatchCheckpoints map[string]string `json:"watchCheckpoints,omitempty"`
 }
 
 // PiTriggerSpec defines the desired state of PiTrigger.

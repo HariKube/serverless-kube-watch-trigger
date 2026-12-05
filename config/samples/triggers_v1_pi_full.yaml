@@ -40,7 +40,6 @@ spec:
     model: gtp-oss-20b
     prompt: "You are the spawned worker; prepend all responses with concise guidance." # Optional: base prompt prefix sent to the spawned worker (becomes the worker's prompt).
     workingDir: /workspace
-    noExtensions: true
     extensions:
       - npm:pi-graft
     timeout: 10m # Per-agent job runtime timeout.

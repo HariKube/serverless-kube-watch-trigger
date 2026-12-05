@@ -13,13 +13,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"text/template"
 	"time"
 
+	"github.com/facette/natsort"
 	"github.com/go-logr/logr"
 	"github.com/go-openapi/inflect"
 	corev1 "k8s.io/api/core/v1"
@@ -50,8 +51,12 @@ const (
 
 	triggerEventReasonWatcherClosed = "WatcherClosed"
 	triggerEventReasonCallFailed    = "TriggerCallFailed"
-	triggerEventTypeCallFailed      = corev1.EventTypeWarning
-	triggerEventTypeWatcherClosed   = corev1.EventTypeWarning
+	// triggerEventReasonMailboxRejected is emitted when a durable-mode mailbox
+	// write is permanently rejected by the API server (entry too large or
+	// invalid) and the event is dropped instead of wedging the reader.
+	triggerEventReasonMailboxRejected = "MailboxWriteRejected"
+	triggerEventTypeCallFailed        = corev1.EventTypeWarning
+	triggerEventTypeWatcherClosed     = corev1.EventTypeWarning
 )
 
 type kubeGetter interface {
@@ -64,44 +69,46 @@ type kubeGetter interface {
 // locking entirely and the reconcile is not serialized across replicas.
 //
 // The returned result is non-nil when the lease is currently held by somebody
-// else and the reconcile has to be requeued. On success the caller must hand
-// the lease back with lease.ClearLease once the trigger reached its target
-// state, otherwise the lease is left to expire on its own.
+// else and the reconcile has to be requeued. On success the returned token is
+// non-empty and must be handed to releaseAnnotationLease once the trigger
+// reached its target state, otherwise the lease is left to expire on its own.
 func acquireAnnotationLease(
 	ctx context.Context,
 	logger logr.Logger,
 	cl client.Client,
 	obj client.Object,
 	lockDuration time.Duration,
-) (bool, *ctrl.Result, error) {
+) (string, *ctrl.Result, error) {
 	if lockDuration <= 0 {
-		return false, nil, nil
+		return "", nil, nil
 	}
 
 	leaseResult, err := lease.TryAcquireLease(ctx, cl, obj, time.Now().UTC(), lockDuration)
 	if err != nil {
 		logger.Error(err, "Trigger annotation lease acquisition failed", "annotation", lease.AnnotationKey)
 
-		return false, nil, err
+		return "", nil, err
 	}
 	if leaseResult.RequeueAfter > 0 {
 		logger.V(1).Info("Trigger annotation lease still active, requeueing", "annotation", lease.AnnotationKey, "requeueAfter", leaseResult.RequeueAfter.String())
 
-		return false, &ctrl.Result{RequeueAfter: leaseResult.RequeueAfter}, nil
+		return "", &ctrl.Result{RequeueAfter: leaseResult.RequeueAfter}, nil
 	}
 	if leaseResult.Conflict {
 		retryAfter := lease.ConflictRetryDelay()
 		logger.V(1).Info("Trigger annotation lease was won by another replica, requeueing", "annotation", lease.AnnotationKey, "requeueAfter", retryAfter.String())
 
-		return false, &ctrl.Result{RequeueAfter: retryAfter}, nil
+		return "", &ctrl.Result{RequeueAfter: retryAfter}, nil
 	}
 
-	return leaseResult.Acquired, nil, nil
+	return leaseResult.Token, nil, nil
 }
 
-// releaseAnnotationLease hands a lease acquired by acquireAnnotationLease back.
-func releaseAnnotationLease(ctx context.Context, logger logr.Logger, cl client.Client, obj client.Object) error {
-	if err := lease.ClearLease(ctx, cl, obj); err != nil {
+// releaseAnnotationLease hands back the acquisition identified by token. A
+// reconcile that outlived its TTL finds a different token (or none) and leaves
+// the replacement holder's lock untouched.
+func releaseAnnotationLease(ctx context.Context, logger logr.Logger, cl client.Client, obj client.Object, token string) error {
+	if err := lease.ReleaseLease(ctx, cl, obj, token); err != nil {
 		logger.Error(err, "Trigger annotation lease release failed", "annotation", lease.AnnotationKey)
 
 		return err
@@ -111,8 +118,9 @@ func releaseAnnotationLease(ctx context.Context, logger logr.Logger, cl client.C
 }
 
 // clearExpiredAnnotationLease drops an annotation lease that was left behind by
-// a reconcile which never released it. A lease that is still valid is kept so a
-// replica that is currently mid-reconcile does not lose its claim.
+// a reconcile which never released it. The expiry check is repeated on the
+// freshly read object inside lease.ClearExpiredLease, so a lock that was
+// re-acquired meanwhile is kept and a replica mid-reconcile never loses it.
 func clearExpiredAnnotationLease(ctx context.Context, logger logr.Logger, cl client.Client, obj client.Object, lockDuration time.Duration) error {
 	if _, ok := obj.GetAnnotations()[lease.AnnotationKey]; !ok {
 		return nil
@@ -120,8 +128,41 @@ func clearExpiredAnnotationLease(ctx context.Context, logger logr.Logger, cl cli
 	if remaining := lease.ActiveLeaseRemaining(obj, time.Now().UTC(), lockDuration); remaining > 0 {
 		return nil
 	}
+	if err := lease.ClearExpiredLease(ctx, cl, obj, time.Now().UTC(), lockDuration); err != nil {
+		logger.Error(err, "Expired trigger annotation lease cleanup failed", "annotation", lease.AnnotationKey)
 
-	return releaseAnnotationLease(ctx, logger, cl, obj)
+		return err
+	}
+
+	return nil
+}
+
+// authoritativeClient routes reads (Get/List) to an uncached reader while
+// writes keep going through the regular client. Lease ownership and mailbox
+// decisions must never be made on informer data: a stale Lease can falsely
+// report ownership lost, a cache selector that excludes bookkeeping objects
+// turns acquisition into a Get→NotFound / Create→AlreadyExists loop, and a
+// stale mailbox can hide an older queued event and break FIFO.
+type authoritativeClient struct {
+	client.Client
+	reader client.Reader
+}
+
+// newAuthoritativeClient wraps cl so reads go through reader. A nil reader
+// returns cl unchanged (tests and single-process setups).
+func newAuthoritativeClient(cl client.Client, reader client.Reader) client.Client {
+	if reader == nil {
+		return cl
+	}
+	return authoritativeClient{Client: cl, reader: reader}
+}
+
+func (c authoritativeClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return c.reader.Get(ctx, key, obj, opts...)
+}
+
+func (c authoritativeClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return c.reader.List(ctx, list, opts...)
 }
 
 func toJson(v any) string {
@@ -137,6 +178,24 @@ func triggerResourceVersion(errorResourceVersion string) string {
 		return "0"
 	}
 	return errorResourceVersion
+}
+
+// advanceMaxResourceVersion moves the shared lastResourceVersion pointer
+// forward to rv when rv is strictly newer than the current value, using a
+// compare-and-swap loop. It is monotonic: a stale rv (one that sorts at or
+// below the current value) is ignored, so concurrent callers completing out
+// of order can never move the checkpoint backwards. It returns true when the
+// checkpoint was advanced. Both the HTTP and Pi trigger watch loops share this
+// so the resume-from-resourceVersion bookkeeping stays identical.
+func advanceMaxResourceVersion(lastResourceVersion *atomic.Pointer[string], rv string) bool {
+	for {
+		lrv := lastResourceVersion.Load()
+		if natsort.Compare(rv, *lrv) {
+			return false
+		} else if lastResourceVersion.CompareAndSwap(lrv, &rv) {
+			return true
+		}
+	}
 }
 
 func buildTriggerResourceInfo(resource metav1.TypeMeta) (schema.GroupVersionResource, schema.GroupVersionKind) {
@@ -418,18 +477,6 @@ func newTriggerHTTPClient(ctx context.Context, getter kubeGetter, namespace stri
 	}, nil
 }
 
-func buildWatchClients(resourceClient dynamic.NamespaceableResourceInterface, namespaces []string) []dynamic.ResourceInterface {
-	if len(namespaces) == 0 {
-		return []dynamic.ResourceInterface{resourceClient}
-	}
-
-	watchClients := make([]dynamic.ResourceInterface, 0, len(namespaces))
-	for _, namespace := range namespaces {
-		watchClients = append(watchClients, resourceClient.Namespace(namespace))
-	}
-	return watchClients
-}
-
 func buildWatcherListOptions(resourceVersion string, sendInitialEvents bool, labelSelector []string, fieldSelector []string) metav1.ListOptions {
 	return metav1.ListOptions{
 		ResourceVersion:      resourceVersion,
@@ -441,39 +488,6 @@ func buildWatcherListOptions(resourceVersion string, sendInitialEvents bool, lab
 		LabelSelector:        strings.Join(labelSelector, ","),
 		FieldSelector:        strings.Join(fieldSelector, ","),
 	}
-}
-
-func stopWatchers(watchers []watch.Interface) {
-	for _, watcher := range watchers {
-		watcher.Stop()
-	}
-}
-
-func openWatchers(ctx context.Context, watchClients []dynamic.ResourceInterface, listOpts metav1.ListOptions) ([]watch.Interface, error) {
-	watchers := make([]watch.Interface, 0, len(watchClients))
-	for _, watchClient := range watchClients {
-		watcher, err := watchClient.Watch(ctx, listOpts)
-		if err != nil {
-			stopWatchers(watchers)
-			return nil, err
-		}
-		watchers = append(watchers, watcher)
-	}
-	return watchers, nil
-}
-
-func buildWatcherSelectCases(watchers []watch.Interface, done <-chan struct{}) []reflect.SelectCase {
-	cases := make([]reflect.SelectCase, len(watchers))
-	for i, watcher := range watchers {
-		cases[i] = reflect.SelectCase{
-			Dir:  reflect.SelectRecv,
-			Chan: reflect.ValueOf(watcher.ResultChan()),
-		}
-	}
-	return append(cases, reflect.SelectCase{
-		Dir:  reflect.SelectRecv,
-		Chan: reflect.ValueOf(done),
-	})
 }
 
 func renderTemplateToString(compiledTemplates map[string]*template.Template, name string, data any) (string, error) {
@@ -660,4 +674,29 @@ func handleTriggerWatcherError(
 	cancel()
 	delete(runningTriggers, triggerRefName)
 	stopWatchers()
+}
+
+// deleteTriggerIncarnation deletes obj only while the API server still holds
+// the exact incarnation (UID) the caller inspected. A check-then-delete without
+// this precondition could remove a same-name replacement that was created
+// between the check and the DELETE reaching the server (for example a stale
+// session-timeout handler firing after the user re-applied the trigger).
+//
+// NotFound and a failed precondition (Conflict) are both reported as
+// "nothing deleted" without error: in either case the incarnation the caller
+// meant to delete is already gone.
+func deleteTriggerIncarnation(ctx context.Context, cl client.Client, obj client.Object) (bool, error) {
+	var opts []client.DeleteOption
+	if uid := obj.GetUID(); uid != "" {
+		opts = append(opts, client.Preconditions{UID: &uid})
+	}
+	err := cl.Delete(ctx, obj, opts...)
+	switch {
+	case err == nil:
+		return true, nil
+	case apierrors.IsNotFound(err), apierrors.IsConflict(err):
+		return false, nil
+	default:
+		return false, err
+	}
 }

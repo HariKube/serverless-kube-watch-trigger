@@ -89,6 +89,7 @@ _test-integration:
 	$(CHAINSAW) test --assert-timeout 120s --test-dir test/integration/03-ephemeral
 	$(CHAINSAW) test --assert-timeout 120s --test-dir test/integration/04-locking
 	$(CHAINSAW) test --assert-timeout 120s --test-dir test/integration/05-scaling
+	$(CHAINSAW) test --assert-timeout 120s --test-dir test/integration/06-restartability
 	$(MAKE) cleanup-test-integration
 
 .PHONY: cleanup-test-integration

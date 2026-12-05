@@ -27,8 +27,10 @@ const (
 	defaultDeadmanTimeout       = 5 * time.Minute
 	deadmanGracePeriod          = time.Minute
 	maxClaimRefreshConflicts    = 8
-	heartbeatKeyPrefix          = "heartbeat/"
-	partitionKeyPrefix          = "partition/"
+	// ConfigMap data keys must match [-._a-zA-Z0-9]+; '/' is rejected by the
+	// API server, so '.' separates the prefix from the partition/pod name.
+	heartbeatKeyPrefix = "heartbeat."
+	partitionKeyPrefix = "partition."
 )
 
 type Mode string
@@ -155,6 +157,16 @@ func (c *Controller) Start(ctx context.Context) error {
 			return nil
 		}
 	}
+	// Immediately reclaim partitions from pods that no longer exist (e.g.
+	// killed by a rollout restart) instead of waiting for their heartbeats
+	// to age past deadmanTimeout. Best-effort: a pods RBAC failure leaves
+	// heartbeat-based pruning as the fallback.
+	if err := c.pruneDeadPodClaims(ctx); err != nil {
+		c.logf("partition: dead-pod claim pruning skipped: %v", err)
+	}
+	if err := c.Refresh(ctx); err != nil {
+		c.logf("partition: post-prune refresh failed: %v", err)
+	}
 	c.notifyListeners(ctx)
 
 	watcher := NewConfigMapWatcher(c.clientset, c.namespace, c.configMapName, c.podName, func(bool) {
@@ -184,6 +196,13 @@ func (c *Controller) Start(ctx context.Context) error {
 			return nil
 		case <-ticker.C:
 			before := c.OwnedPartitions()
+			// Reclaim partitions from pods that vanished without their
+			// heartbeat expiring (e.g. killed mid-rollout after this replica
+			// started, so the startup prune saw them still terminating).
+			// Best-effort: heartbeat-based pruning remains the fallback.
+			if err := c.pruneDeadPodClaims(ctx); err != nil {
+				c.logf("partition: dead-pod claim pruning skipped: %v", err)
+			}
 			if err := c.Refresh(ctx); err != nil {
 				continue
 			}
@@ -238,6 +257,91 @@ func (c *Controller) OwnedPartitions() []string {
 	return partitions
 }
 
+// logf writes a diagnostic line to stderr. The partition controller has no
+// logr dependency, so keep it minimal.
+func (c *Controller) logf(format string, args ...interface{}) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+}
+
+// pruneDeadPodClaims removes heartbeat and partition-claim entries owned by
+// pods that no longer exist in the operator namespace. This closes the
+// failover gap where a killed pod's claims stay valid until deadmanTimeout
+// expires (up to 5 minutes), silently dropping every trigger on those
+// partitions. Claims of still-existing pods are untouched, so a slow but
+// alive replica keeps its partitions. Best-effort: any error (e.g. missing
+// pods RBAC) is returned to the caller and heartbeat-based pruning remains
+// the fallback.
+func (c *Controller) pruneDeadPodClaims(ctx context.Context) error {
+	cm, err := c.ensureConfigMap(ctx)
+	if err != nil {
+		return err
+	}
+	if len(cm.Data) == 0 {
+		return nil
+	}
+
+	podNames := map[string]struct{}{}
+	for key, owner := range cm.Data {
+		if strings.HasPrefix(key, heartbeatKeyPrefix) {
+			podNames[strings.TrimPrefix(key, heartbeatKeyPrefix)] = struct{}{}
+		} else if strings.HasPrefix(key, partitionKeyPrefix) && owner != "" {
+			podNames[owner] = struct{}{}
+		}
+	}
+	delete(podNames, c.podName)
+	if len(podNames) == 0 {
+		return nil
+	}
+
+	pods, err := c.clientset.CoreV1().Pods(c.namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+	live := map[string]struct{}{}
+	for _, pod := range pods.Items {
+		if pod.DeletionTimestamp == nil {
+			live[pod.Name] = struct{}{}
+		}
+	}
+
+	dead := map[string]struct{}{}
+	for podName := range podNames {
+		if _, ok := live[podName]; !ok {
+			dead[podName] = struct{}{}
+		}
+	}
+	if len(dead) == 0 {
+		return nil
+	}
+
+	updated := cm.DeepCopy()
+	if updated.Data == nil {
+		return nil
+	}
+	changed := false
+	for key, owner := range updated.Data {
+		switch {
+		case strings.HasPrefix(key, heartbeatKeyPrefix):
+			if _, isDead := dead[strings.TrimPrefix(key, heartbeatKeyPrefix)]; isDead {
+				delete(updated.Data, key)
+				changed = true
+			}
+		case strings.HasPrefix(key, partitionKeyPrefix):
+			if _, isDead := dead[owner]; isDead {
+				delete(updated.Data, key)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if _, err := c.clientset.CoreV1().ConfigMaps(c.namespace).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (c *Controller) Refresh(ctx context.Context) error {
 	if c == nil || c.mode == ModeSingleWorker {
 		return nil
@@ -261,19 +365,28 @@ func (c *Controller) Refresh(ctx context.Context) error {
 
 		quota := calculateQuota(len(activePods))
 		owned := claimPartitions(updated.Data, c.podName, quota)
-		c.setOwnedPartitions(owned)
 
 		if equalStringMap(cm.Data, updated.Data) {
+			// Nothing to persist, but publish only what is already committed in
+			// the map (cm.Data) so local routing never reflects uncommitted
+			// claims. claimPartitions mutates `updated`, not cm, so recompute
+			// against the committed state.
+			c.setOwnedPartitions(claimPartitions(cm.Data, c.podName, quota))
 			return nil
 		}
 
 		if _, err := c.clientset.CoreV1().ConfigMaps(c.namespace).Update(ctx, updated, metav1.UpdateOptions{}); err != nil {
 			if apierrors.IsConflict(err) {
+				// Do not publish: recompute ownership from a fresh read on the
+				// next attempt. Local routing stays fail-closed (only committed
+				// ownership is ever advertised).
 				continue
 			}
 			return err
 		}
 
+		// Commit succeeded; only now is it safe to advertise ownership locally.
+		c.setOwnedPartitions(owned)
 		return nil
 	}
 

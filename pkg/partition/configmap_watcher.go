@@ -69,12 +69,6 @@ func (cmw *ConfigMapWatcher) Start(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-deadmanTimer.C:
-			// If the deadman timer fires with no API events, proactively release this pod's
-			// heartbeat and partition claims so other replicas can recover ownership quickly,
-			// then preserve the original fail-closed behavior by terminating via panic.
-			cmw.WipeConfigMap(context.Background())
-			panic("configmap watcher received no API events before the deadman timeout elapsed")
 		default:
 		}
 
@@ -89,17 +83,41 @@ func (cmw *ConfigMapWatcher) Start(ctx context.Context) {
 			continue
 		}
 
-		for event := range watcher.ResultChan() {
-			if event.Type != watch.Added && event.Type != watch.Modified {
-				continue
-			}
-			resetTimer(deadmanTimer, cmw.deadmanTimeout)
+		// The deadman timer must be checked *inside* the event loop: a silent
+		// but open watch never yields an event, so selecting on the timer only
+		// around the loop (or via default:) would let the watch block forever
+		// and the deadman would never fire. Select on the result channel, the
+		// timer and the context together so silence is detected promptly.
+		resultCh := watcher.ResultChan()
+	watchLoop:
+		for {
+			select {
+			case <-ctx.Done():
+				watcher.Stop()
+				return
+			case <-deadmanTimer.C:
+				// No API events arrived before the deadman timeout: proactively
+				// release this pod's heartbeat and partition claims so other
+				// replicas can recover ownership quickly, then preserve the
+				// original fail-closed behavior by terminating via panic.
+				cmw.WipeConfigMap(context.Background())
+				panic("configmap watcher received no API events before the deadman timeout elapsed")
+			case event, ok := <-resultCh:
+				if !ok {
+					// Watch closed by the server; reopen.
+					break watchLoop
+				}
+				if event.Type != watch.Added && event.Type != watch.Modified {
+					continue
+				}
+				resetTimer(deadmanTimer, cmw.deadmanTimeout)
 
-			cm, ok := event.Object.(*corev1.ConfigMap)
-			if !ok || cmw.onReset == nil {
-				continue
+				cm, ok := event.Object.(*corev1.ConfigMap)
+				if !ok || cmw.onReset == nil {
+					continue
+				}
+				cmw.onReset(len(cm.Data) == 0)
 			}
-			cmw.onReset(len(cm.Data) == 0)
 		}
 	}
 }

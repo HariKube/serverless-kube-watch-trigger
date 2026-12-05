@@ -81,8 +81,7 @@ func newReconciler() *HTTPTriggerReconciler {
 		Recorder:            record.NewFakeRecorder(10),
 		PartitionController: partition.NewSingleWorkerController(),
 		ctx:                 ctx,
-		runningTriggersLock: sync.Mutex{},
-		runningTriggers:     map[string]func(){},
+		sessionRegistry:     sessionRegistry{runningTriggers: map[string]func(){}},
 		triggerLocksLock:    sync.Mutex{},
 		triggerLocks:        map[string]*sync.Mutex{},
 	}
@@ -92,14 +91,24 @@ func newReconciler() *HTTPTriggerReconciler {
 	return r
 }
 
+// newDistributedReconciler builds a reconciler in distributed-partition mode,
+// where watcher sessions are fenced by a coordination Lease (session-lease
+// tests need this; the default single-worker mode is leaseless).
+func newDistributedReconciler() *HTTPTriggerReconciler {
+	r := newReconciler()
+	r.PartitionController = partition.NewDistributedController(fake.NewSimpleClientset(), "default", "test-pod")
+	Expect(r.PartitionController.Refresh(ctx)).To(Succeed())
+	r.partitionController = r.PartitionController
+	return r
+}
+
 // Unit tests for detachRunningTriggerLocked behavior (HTTPTriggerReconciler).
 func TestDetachRunningTriggerLockedPrefersRunningTriggersCancelHTTP(t *testing.T) {
 	r := &HTTPTriggerReconciler{
 		Recorder:            record.NewFakeRecorder(10),
 		PartitionController: partition.NewSingleWorkerController(),
 		ctx:                 context.Background(),
-		runningTriggersLock: sync.Mutex{},
-		runningTriggers:     map[string]func(){},
+		sessionRegistry:     sessionRegistry{runningTriggers: map[string]func(){}},
 		triggerLocksLock:    sync.Mutex{},
 		triggerLocks:        map[string]*sync.Mutex{},
 	}
@@ -139,8 +148,7 @@ func TestDetachRunningTriggerLockedFallsBackToSessionStopHTTP(t *testing.T) {
 		Recorder:            record.NewFakeRecorder(10),
 		PartitionController: partition.NewSingleWorkerController(),
 		ctx:                 context.Background(),
-		runningTriggersLock: sync.Mutex{},
-		runningTriggers:     map[string]func(){},
+		sessionRegistry:     sessionRegistry{runningTriggers: map[string]func(){}},
 		triggerLocksLock:    sync.Mutex{},
 		triggerLocks:        map[string]*sync.Mutex{},
 	}
@@ -209,8 +217,7 @@ func TestDetachRunningTriggerLockedUnregistersDeletionWatcherHTTP(t *testing.T) 
 		Recorder:            record.NewFakeRecorder(10),
 		PartitionController: partition.NewSingleWorkerController(),
 		ctx:                 context.Background(),
-		runningTriggersLock: sync.Mutex{},
-		runningTriggers:     map[string]func(){},
+		sessionRegistry:     sessionRegistry{runningTriggers: map[string]func(){}},
 		triggerLocksLock:    sync.Mutex{},
 		triggerLocks:        map[string]*sync.Mutex{},
 	}
@@ -263,8 +270,7 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 
 	It("drains running triggers without holding the mutex while callbacks run", func() {
 		r := &HTTPTriggerReconciler{
-			runningTriggersLock: sync.Mutex{},
-			runningTriggers:     map[string]func(){},
+			sessionRegistry: sessionRegistry{runningTriggers: map[string]func(){}},
 		}
 		callbackRan := make(chan struct{})
 		done := make(chan struct{})
@@ -406,9 +412,12 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 			Expect(registered).To(BeTrue())
 
 			// Swap in a spy cancel so we can observe the session being stopped.
+			// Keep the real stop so the watcher does not leak into later specs.
 			r.runningTriggersLock.Lock()
+			realStop := r.runningTriggers[key]
 			r.runningTriggers[key] = func() { cancelCalled.Store(true) }
 			r.runningTriggersLock.Unlock()
+			DeferCleanup(realStop)
 
 			// Simulate a hard delete (no finalizer): the object disappears, so
 			// the next reconcile's Get returns NotFound.
@@ -590,15 +599,17 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 			}
 			r.runningTriggersLock.Unlock()
 
-			// Simulate an error condition so the next reconcile does NOT short-circuit.
-			// Patch status.Phase to Error so the short-circuit check fails.
+			// Change the spec (new generation) so the next reconcile does NOT
+			// short-circuit on the settled Running session. (A runtime Error
+			// phase alone no longer restarts a live session: the session owns
+			// the retry.)
 			latest := &triggersv1.HTTPTrigger{}
 			Expect(k8sClient.Get(bgCtx, nsn, latest)).To(Succeed())
 			patched := latest.DeepCopy()
-			patched.Status.Phase = triggersv1.TriggerPhaseError
-			Expect(k8sClient.Status().Patch(bgCtx, patched, client.MergeFrom(latest))).To(Succeed())
+			patched.Spec.Method = "PUT"
+			Expect(k8sClient.Patch(bgCtx, patched, client.MergeFrom(latest))).To(Succeed())
 
-			// Second reconcile while watcher is still running - should call cancel and return early.
+			// Second reconcile while watcher is still running - should call cancel and start a new session.
 			_, err = r.Reconcile(bgCtx, reconcile.Request{NamespacedName: nsn})
 			Expect(err).NotTo(HaveOccurred())
 
@@ -1912,7 +1923,7 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 				triggerLockDuration = 5 * time.Second
 			)
 			trigger := &triggersv1.HTTPTrigger{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{partition.DistributionLabelKey: "item-1"}},
 				Spec: triggersv1.HTTPTriggerSpec{
 					TriggerSpec: triggersv1.TriggerSpec{
 						Resource:     metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
@@ -1936,7 +1947,7 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 			}
 			Expect(k8sClient.Create(bgCtx, leaseObj)).To(Succeed())
 
-			r := newReconciler()
+			r := newDistributedReconciler()
 
 			result, err := r.Reconcile(bgCtx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: ns}})
 			Expect(err).NotTo(HaveOccurred())
@@ -1957,7 +1968,7 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 			DeferCleanup(srv.Close)
 
 			trigger := &triggersv1.HTTPTrigger{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{partition.DistributionLabelKey: "item-1"}},
 				Spec: triggersv1.HTTPTriggerSpec{
 					TriggerSpec: triggersv1.TriggerSpec{
 						Resource:     metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
@@ -1971,7 +1982,7 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 			DeferCleanup(func() { cleanupTrigger(bgCtx, name) })
 
 			expectedLease := newTriggerSessionLease("httptrigger", trigger, ns+"/"+name, trigger.Spec.LockDuration.Duration)
-			r := newReconciler()
+			r := newDistributedReconciler()
 
 			_, err := r.Reconcile(bgCtx, reconcile.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: ns}})
 			Expect(err).NotTo(HaveOccurred())
@@ -2036,7 +2047,7 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 		It("does not start a watcher session from WatchInit while another replica holds the session lease", func() {
 			const name = "httptrigger-watchinit-active-session-lease"
 			trigger := &triggersv1.HTTPTrigger{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Labels: map[string]string{partition.DistributionLabelKey: "item-1"}},
 				Spec: triggersv1.HTTPTriggerSpec{
 					TriggerSpec: triggersv1.TriggerSpec{
 						Resource:   metav1.TypeMeta{Kind: "ConfigMap", APIVersion: "v1"},
@@ -2059,7 +2070,7 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 			}
 			Expect(k8sClient.Create(bgCtx, leaseObj)).To(Succeed())
 
-			r := newReconciler()
+			r := newDistributedReconciler()
 			Expect(r.WatchInit(bgCtx)).To(Succeed())
 
 			r.runningTriggersLock.Lock()
@@ -2073,10 +2084,10 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 			clientset := fake.NewSimpleClientset(&corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: partition.DefaultConfigMapName, Namespace: ns},
 				Data: map[string]string{
-					"heartbeat/pod-a":  time.Now().UTC().Format(time.RFC3339),
-					"heartbeat/pod-b":  time.Now().UTC().Format(time.RFC3339),
-					"partition/item-1": "pod-b",
-					"partition/item-2": "pod-b",
+					"heartbeat.pod-a":  time.Now().UTC().Format(time.RFC3339),
+					"heartbeat.pod-b":  time.Now().UTC().Format(time.RFC3339),
+					"partition.item-1": "pod-b",
+					"partition.item-2": "pod-b",
 				},
 			})
 			partitionController := partition.NewDistributedController(clientset, ns, "pod-a")

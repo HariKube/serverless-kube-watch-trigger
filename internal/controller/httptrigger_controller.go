@@ -25,15 +25,12 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"reflect"
 	"sync"
-	"sync/atomic"
 	"text/template"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 
-	"github.com/facette/natsort"
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -72,28 +69,58 @@ func (w *Watcher) Start(ctx context.Context) error {
 // HTTPTriggerReconciler reconciles a HTTPTrigger object
 type HTTPTriggerReconciler struct {
 	client.Client
+	// APIReader, when set, is an uncached reader (manager.GetAPIReader()) used
+	// for annotation and session Lease ownership reads; see leaseClient.
+	APIReader     client.Reader
 	Scheme        *runtime.Scheme
 	DynamicClient *dynamic.DynamicClient
 	Recorder      record.EventRecorder
 
 	PartitionController *partition.Controller
-	DeletionWatcher     *triggerwatcher.GlobalDeletionWatcher
 
 	deliveryGateRegistry
 
-	ctx                    context.Context
-	runningTriggersLock    sync.Mutex
-	runningTriggers        map[string]func()
-	runningTriggerSessions map[string]*httpTriggerSession
+	// sessionRegistry holds the lease-fenced watcher sessions (shared code).
+	sessionRegistry
+
+	ctx context.Context
 
 	triggerLocksLock sync.Mutex
 	triggerLocks     map[string]*sync.Mutex
 }
 
-type httpTriggerSession struct {
-	stop             func()
-	sessionLease     triggerSessionLease
-	leaseRenewerDone chan struct{}
+// httpTriggerSession is the per-controller name of the shared triggerSession handle.
+type httpTriggerSession = triggerSession
+
+// httpDeliveryTask is a fully self-contained unit of work describing one HTTP
+// delivery: every template has already been rendered and every secret resolved
+// by the watch-loop reader before the task is enqueued, so a delivery worker
+// only has to perform the (potentially slow) HTTP call. Decoupling rendering
+// from delivery lets the reader keep consuming watch events while earlier
+// deliveries are still in flight, which is what prevents a slow endpoint from
+// blocking the processing of subsequent changes to the same (or any) resource.
+type httpDeliveryTask struct {
+	eventType string
+	metadata  map[string]interface{}
+	method    string
+	url       string
+	body      string
+	headers   map[string]string
+	rv        string
+	// stream is the watch stream the event arrived on; its acceptance
+	// tracker is advanced once the delivery succeeded (in-memory mode).
+	stream *watchStream
+}
+
+// httpDeliveryQueueCapacity sizes the bounded delivery-task buffer. It scales
+// with the worker count so that, even when every worker is busy on a slow
+// call, the reader can still accept a burst of further events before applying
+// back-pressure. A generous per-worker buffer keeps bursty change storms from
+// stalling the reader while still bounding in-flight memory.
+func httpDeliveryQueueCapacity(concurrency uint8) int {
+	const perWorker = 64
+	workers := int(normalizeConcurrency(concurrency))
+	return workers * perWorker
 }
 
 // triggerLock returns the mutex that serializes reconcile work (session
@@ -113,49 +140,6 @@ func (r *HTTPTriggerReconciler) triggerLock(triggerRefName string) *sync.Mutex {
 	r.triggerLocks[triggerRefName] = mu
 
 	return mu
-}
-
-// stopRunningTrigger cancels and removes the watcher session for a trigger.
-// runningTriggersLock must NOT be held by the caller.
-func (r *HTTPTriggerReconciler) stopRunningTrigger(triggerRefName string) {
-	r.runningTriggersLock.Lock()
-	stopFn := r.detachRunningTriggerLocked(triggerRefName)
-	r.runningTriggersLock.Unlock()
-
-	if stopFn != nil {
-		stopFn()
-	}
-}
-
-// detachRunningTriggerLocked removes the watcher session bookkeeping for a trigger and
-// returns the stop function that must be invoked after releasing runningTriggersLock.
-func (r *HTTPTriggerReconciler) detachRunningTriggerLocked(triggerRefName string) func() {
-	// Prefer an explicit running trigger cancel function; fall back to any
-	// session.stop present for this trigger. We intentionally allow a nil
-	// stored cancel to fall through to the session stop (matching prior
-	// behavior).
-	stopFn := r.runningTriggers[triggerRefName]
-	if stopFn == nil {
-		if session := r.runningTriggerSessions[triggerRefName]; session != nil {
-			stopFn = session.stop
-		}
-	}
-
-	// Clear any running entries for this trigger.
-	delete(r.runningTriggers, triggerRefName)
-	delete(r.runningTriggerSessions, triggerRefName)
-
-	// Only record a session stop metric if we actually have a stop fn to call.
-	if stopFn != nil {
-		recordControllerSessionStop(metricControllerHTTPTrigger)
-	}
-
-	// Always unregister the deletion watcher task if present.
-	if r.DeletionWatcher != nil {
-		r.DeletionWatcher.UnregisterTask(triggerRefName)
-	}
-
-	return stopFn
 }
 
 // +kubebuilder:rbac:groups=triggers.harikube.info,resources=httptriggers,verbs=get;list;watch;create;update;patch;delete
@@ -213,10 +197,10 @@ func (r *HTTPTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// before the running session is torn down so a trigger whose lease is held
 	// by another replica keeps its current watcher instead of going dark until
 	// the requeue fires.
-	annotationLeaseAcquired, annotationLeaseRequeue, err := acquireAnnotationLease(
+	annotationLeaseToken, annotationLeaseRequeue, err := acquireAnnotationLease(
 		ctx,
 		logger,
-		r.Client,
+		r.leaseClient(),
 		&trigger,
 		trigger.Spec.LockDuration.Duration,
 	)
@@ -227,14 +211,14 @@ func (r *HTTPTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return *annotationLeaseRequeue, nil
 	}
 	triggerSettled := false
-	if annotationLeaseAcquired {
+	if annotationLeaseToken != "" {
 		defer func() {
 			// A failed reconcile keeps the lease so the next attempt (or the
 			// requeue that follows) still observes an exclusive claim.
 			if !triggerSettled {
 				return
 			}
-			_ = releaseAnnotationLease(ctx, logger, r.Client, &trigger)
+			_ = releaseAnnotationLease(ctx, logger, r.leaseClient(), &trigger, annotationLeaseToken)
 		}()
 	}
 
@@ -274,6 +258,10 @@ func (r *HTTPTriggerReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 	if createResult != nil {
+		// Waiting for another replica's session is not a failed reconcile.
+		// Release our short-lived annotation claim so a standby does not
+		// continually hold it while the active watcher owns the session Lease.
+		triggerSettled = true
 		return *createResult, nil
 	}
 
@@ -307,9 +295,39 @@ func (r *HTTPTriggerReconciler) preflightReconcile(ctx context.Context, logger l
 		r.remove(triggerRefName)
 		return true, nil
 	}
+	// spec.timeout is measured from creation, not from session start. A
+	// trigger whose lifetime already elapsed (controller downtime, failover,
+	// or a timeout shorter than the API server's timestamp granularity) is
+	// deleted here instead of starting a session that would expire at once;
+	// the deletion reconcile then delivers the timeout callback as usual.
+	if sessionTimeout := trigger.Spec.Timeout.Duration; sessionTimeout > 0 &&
+		time.Now().After(trigger.CreationTimestamp.Add(sessionTimeout)) {
+		logger.Info("Trigger already timed out before reconcile; requesting deletion", "timeout", sessionTimeout.String())
+		deleteCtx, deleteCancel := context.WithTimeout(ctx, 10*time.Second)
+		defer deleteCancel()
+		if deleted, err := deleteTriggerIncarnation(deleteCtx, r.Client, trigger); err != nil {
+			return true, err
+		} else if !deleted {
+			logger.V(1).Info("Timed out trigger was replaced or removed before deletion; skipping", "uid", trigger.UID)
+		}
+		r.stopRunningTrigger(triggerRefName)
+		return true, nil
+	}
 	if r.PartitionController != nil && !r.PartitionController.OwnsObject(trigger) {
 		r.stopRunningTrigger(triggerRefName)
 		r.remove(triggerRefName)
+		return true, nil
+	}
+	if trigger.Status.Phase == triggersv1.TriggerPhaseError &&
+		trigger.Status.LastGeneration == trigger.Generation && r.hasLocalSession(triggerRefName) {
+		// A runtime delivery failure latched the phase to Error while the
+		// session is alive and still retrying (durable mode retries the
+		// mailbox head forever). Rebuilding the session here would cancel
+		// that retry, replay the event and fail again — a restart storm
+		// that also never lets spec.timeout fire. The session owns the retry;
+		// the status latch is cleared by the next successful delivery or by
+		// the recovery restart once the session really is gone.
+		logger.V(1).Info("Trigger reports a runtime error but its session is live; leaving the session to retry")
 		return true, nil
 	}
 	if trigger.Status.Phase == triggersv1.TriggerPhaseRunning {
@@ -317,6 +335,22 @@ func (r *HTTPTriggerReconciler) preflightReconcile(ctx context.Context, logger l
 			return true, err
 		}
 		if trigger.Status.LastGeneration == trigger.Generation {
+			if !r.hasLocalSession(triggerRefName) {
+				// Running without a local watcher session: the previous session
+				// was torn down after a lost session Lease (or the Lease was
+				// held elsewhere when we last tried). Rebuild it; the session
+				// Lease decides whether this replica may do so now.
+				logger.Info("Trigger is Running without a local watcher session; rebuilding session")
+				return false, nil
+			}
+			if stamp, ok := trigger.Annotations[piTriggerWorkerFinishedRequeueAnnotation]; ok {
+				// Operator (or peer) asked for a mailbox re-scan: hand it to the
+				// local session and acknowledge the stamp.
+				r.localSession(triggerRefName).requestBacklogScan()
+				if err := ackDrainRequestAnnotation(ctx, r.Client, trigger, stamp); err != nil && !apierrors.IsConflict(err) {
+					return true, err
+				}
+			}
 			return true, nil
 		}
 	}
@@ -334,86 +368,7 @@ func (r *HTTPTriggerReconciler) preflightReconcile(ctx context.Context, logger l
 // replica that is mid-reconcile keeps its claim, and the current reconcile
 // requeues on it instead of racing ahead.
 func (r *HTTPTriggerReconciler) clearExpiredAnnotationLease(ctx context.Context, logger logr.Logger, trigger *triggersv1.HTTPTrigger) error {
-	return clearExpiredAnnotationLease(ctx, logger, r.Client, trigger, trigger.Spec.LockDuration.Duration)
-}
-
-func (r *HTTPTriggerReconciler) acquireSessionLease(ctx context.Context, logger logr.Logger, triggerRefName string, trigger *triggersv1.HTTPTrigger) (triggerSessionLease, *ctrl.Result, error) {
-	sessionLease := newTriggerSessionLease("httptrigger", trigger, triggerRefName, trigger.Spec.LockDuration.Duration)
-	leaseResult, err := lease.TryAcquireCoordinationLease(
-		ctx,
-		r.Client,
-		client.ObjectKey{Namespace: sessionLease.namespace, Name: sessionLease.name},
-		sessionLease.holderIdentity,
-		time.Now().UTC(),
-		sessionLease.duration,
-	)
-	if err != nil {
-		logger.Error(err, "Trigger session lease acquisition failed", "lease", sessionLease.name)
-		return triggerSessionLease{}, nil, err
-	}
-	if leaseResult.RequeueAfter > 0 {
-		logger.V(1).Info("Trigger session lease is held by another replica, requeueing", "lease", sessionLease.name, "requeueAfter", leaseResult.RequeueAfter.String())
-		return triggerSessionLease{}, &ctrl.Result{RequeueAfter: leaseResult.RequeueAfter}, nil
-	}
-	return sessionLease, nil, nil
-}
-
-func (r *HTTPTriggerReconciler) startSessionLeaseRenewer(ctx context.Context, logger logr.Logger, triggerRefName string, session *httpTriggerSession) {
-	if session == nil {
-		return
-	}
-	renewEvery := session.sessionLease.duration / 3
-	if renewEvery < time.Second {
-		renewEvery = time.Second
-	}
-	go func() {
-		if session.leaseRenewerDone != nil {
-			defer close(session.leaseRenewerDone)
-		}
-		ticker := time.NewTicker(renewEvery)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
-			if ctx.Err() != nil {
-				return
-			}
-
-			renewed, err := lease.RenewCoordinationLease(
-				ctx,
-				r.Client,
-				client.ObjectKey{Namespace: session.sessionLease.namespace, Name: session.sessionLease.name},
-				session.sessionLease.holderIdentity,
-				time.Now().UTC(),
-				session.sessionLease.duration,
-			)
-			if ctx.Err() != nil {
-				return
-			}
-			if err == nil && renewed {
-				continue
-			}
-			if err != nil {
-				logger.Error(err, "Trigger session lease renew failed", "lease", session.sessionLease.name)
-			} else {
-				logger.Info("Trigger session lease lost; stopping watcher session", "lease", session.sessionLease.name)
-			}
-
-			r.runningTriggersLock.Lock()
-			var stopFn func()
-			if currentSession, ok := r.runningTriggerSessions[triggerRefName]; ok && currentSession == session {
-				stopFn = r.detachRunningTriggerLocked(triggerRefName)
-			}
-			r.runningTriggersLock.Unlock()
-			if stopFn != nil {
-				stopFn()
-			}
-			return
-		}
-	}()
+	return clearExpiredAnnotationLease(ctx, logger, r.leaseClient(), trigger, trigger.Spec.LockDuration.Duration)
 }
 
 func (r *HTTPTriggerReconciler) deliverOwnerLeaseTimeoutCallback(ctx context.Context, logger logr.Logger, triggerRefName string, trigger *triggersv1.HTTPTrigger) error {
@@ -495,7 +450,7 @@ func (r *HTTPTriggerReconciler) deliverOwnerLeaseTimeoutCallback(ctx context.Con
 
 	contentType := trigger.Spec.Body.ContentType
 	if contentType == "" {
-		contentType = "application/json"
+		contentType = defaultContentType
 	}
 	headers, err := buildTriggerHeaders(contentType, trigger.Spec.Headers, headerSecrets, compiledTemplates, payload)
 	if err != nil {
@@ -561,7 +516,7 @@ func (r *HTTPTriggerReconciler) expiredOwnerLeaseName(ctx context.Context, trigg
 			}
 			return "", false, err
 		}
-		if leaseTimedOut(ownerLease, now) {
+		if lease.OwnerLeaseExpired(ownerLease, now) {
 			return owner.Name, true, nil
 		}
 	}
@@ -569,30 +524,42 @@ func (r *HTTPTriggerReconciler) expiredOwnerLeaseName(ctx context.Context, trigg
 	return "", false, nil
 }
 
-func leaseTimedOut(ownerLease *coordinationv1.Lease, now time.Time) bool {
-	if ownerLease == nil || ownerLease.Spec.LeaseDurationSeconds == nil || *ownerLease.Spec.LeaseDurationSeconds <= 0 {
-		return false
-	}
-
-	var renewedAt time.Time
-	switch {
-	case ownerLease.Spec.RenewTime != nil && !ownerLease.Spec.RenewTime.Time.IsZero():
-		renewedAt = ownerLease.Spec.RenewTime.Time
-	case ownerLease.Spec.AcquireTime != nil && !ownerLease.Spec.AcquireTime.Time.IsZero():
-		renewedAt = ownerLease.Spec.AcquireTime.Time
-	case !ownerLease.CreationTimestamp.IsZero():
-		renewedAt = ownerLease.CreationTimestamp.Time
-	default:
-		return false
-	}
-
-	expiresAt := renewedAt.Add(time.Duration(*ownerLease.Spec.LeaseDurationSeconds) * time.Second)
-	return !expiresAt.After(now)
+// leaseClient is the client used for session Lease operations: writes go to
+// the API server, reads bypass the informer cache (see authoritativeClient).
+func (r *HTTPTriggerReconciler) leaseClient() client.Client {
+	return newAuthoritativeClient(r.Client, r.APIReader)
 }
 
 //nolint:gocyclo
 func (r *HTTPTriggerReconciler) createTrigger(reconcileCtx context.Context, reconcileLogger logr.Logger, triggerRefName string, trigger *triggersv1.HTTPTrigger) (*ctrl.Result, error) {
-	resourceVersion := triggerResourceVersion(trigger.Status.ErrorResourceVersion)
+	// Per-stream restart positions: the persisted checkpoints when they belong
+	// to this generation, else the legacy single cursor as fallback. The
+	// informer cache can lag the checkpoint flusher (10s tick), so resume
+	// positions are re-read through the uncached reader: restarting from a
+	// stale, older checkpoint replays already-accepted events (at-least-once),
+	// while restarting from a heuristic cursor that ran ahead can skip them.
+	// The trigger's own resourceVersion only seeds the legacy cursor when this
+	// incarnation already ran once (i.e. some checkpoint state exists): for a
+	// fresh first session the trigger RV can be ahead of the watched source,
+	// and using it would skip everything below it.
+	var resourceVersion string
+	if len(trigger.Status.WatchCheckpoints) > 0 || trigger.Status.ErrorResourceVersion != "" {
+		resourceVersion = triggerResourceVersion(trigger.Status.ErrorResourceVersion)
+	}
+	lastGeneration := trigger.Status.LastGeneration
+	watchCheckpoints := trigger.Status.WatchCheckpoints
+	latest := &triggersv1.HTTPTrigger{}
+	if err := r.authoritativeReader().Get(reconcileCtx, client.ObjectKeyFromObject(trigger), latest); err == nil {
+		if latest.UID == trigger.UID {
+			if latest.Status.LastGeneration > lastGeneration {
+				lastGeneration = latest.Status.LastGeneration
+			}
+			watchCheckpoints = latest.Status.WatchCheckpoints
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return nil, err
+	}
+	restartCheckpoints := restartCheckpointsFor(watchCheckpoints, lastGeneration, trigger.Generation)
 	gvr, gvk := buildTriggerResourceInfo(trigger.Spec.Resource)
 	eventTypes := buildTriggerEventTypes(trigger.Spec.EventType)
 
@@ -645,9 +612,10 @@ func (r *HTTPTriggerReconciler) createTrigger(reconcileCtx context.Context, reco
 	if err != nil {
 		return nil, err
 	}
-	watchClients := buildWatchClients(resourceClient, trigger.Spec.Namespaces)
+	streamStarts := buildWatchStreamStarts(resourceClient, trigger.Spec.Namespaces, restartCheckpoints, resourceVersion)
 
-	sessionLease, result, err := r.acquireSessionLease(reconcileCtx, reconcileLogger, triggerRefName, trigger)
+	r.ensureSessionRegistry(metricControllerHTTPTrigger, httpTriggerRecoveryObject)
+	sessionLease, result, err := r.acquireSessionLease(reconcileCtx, r.leaseClient(), r.Scheme, reconcileLogger, triggerRefName, trigger, &trigger.Spec.TriggerSpec)
 	if err != nil || result != nil {
 		return result, err
 	}
@@ -657,134 +625,48 @@ func (r *HTTPTriggerReconciler) createTrigger(reconcileCtx context.Context, reco
 	ctx := sessionCtx
 	var timeoutCancel context.CancelFunc
 	if sessionTimeout > 0 {
-		ctx, timeoutCancel = context.WithTimeout(sessionCtx, sessionTimeout)
+		// Measured from creation, not from session start: a session rebuilt
+		// after a runtime error or failover must not restart the clock.
+		remainingTimeout := time.Until(trigger.CreationTimestamp.Add(sessionTimeout))
+		ctx, timeoutCancel = context.WithTimeout(sessionCtx, remainingTimeout)
 	}
 
-	var session *httpTriggerSession
-	var stopSessionOnce sync.Once
-	stopSession := func() {
-		stopSessionOnce.Do(func() {
-			if timeoutCancel != nil {
-				timeoutCancel()
-			}
-			sessionCancel()
-			if session != nil && session.leaseRenewerDone != nil {
-				select {
-				case <-session.leaseRenewerDone:
-				case <-time.After(2 * time.Second):
-				}
-			}
-			releaseCtx, releaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer releaseCancel()
-			if err := lease.ReleaseCoordinationLease(
-				releaseCtx,
-				r.Client,
-				client.ObjectKey{Namespace: sessionLease.namespace, Name: sessionLease.name},
-				sessionLease.holderIdentity,
-			); err != nil {
-				reconcileLogger.Error(err, "Trigger session lease release failed", "lease", sessionLease.name)
-			}
-		})
-	}
-
-	session = &httpTriggerSession{stop: stopSession, sessionLease: sessionLease, leaseRenewerDone: make(chan struct{})}
-
-	r.runningTriggersLock.Lock()
-	if r.runningTriggers == nil {
-		r.runningTriggers = map[string]func(){}
-	}
-	if r.runningTriggerSessions == nil {
-		r.runningTriggerSessions = map[string]*httpTriggerSession{}
-	}
-	r.runningTriggers[triggerRefName] = stopSession
-	r.runningTriggerSessions[triggerRefName] = session
-	r.runningTriggersLock.Unlock()
-	recordControllerSessionStart(metricControllerHTTPTrigger)
-	r.startSessionLeaseRenewer(ctx, reconcileLogger, triggerRefName, session)
-	if r.DeletionWatcher != nil {
-		r.DeletionWatcher.RegisterTask(triggerRefName, stopSession)
-	}
+	session := r.startSession(ctx, r.leaseClient(), reconcileLogger, triggerRefName, sessionLease, func() {
+		if timeoutCancel != nil {
+			timeoutCancel()
+		}
+		sessionCancel()
+	})
 
 	triggerKey := client.ObjectKeyFromObject(trigger)
 	triggerUID := trigger.UID
 	triggerGeneration := trigger.Generation
 
-	listOpts := buildWatcherListOptions(resourceVersion, trigger.Spec.SendInitialEvents, trigger.Spec.LabelSelector, trigger.Spec.FieldSelector)
-
-	watchers, err := openWatchers(ctx, watchClients, listOpts)
+	streamLogger := reconcileLogger.WithValues("trigger", triggerRefName, "grv", gvr.String())
+	streams, err := openWatchStreams(ctx, streamLogger, metricControllerHTTPTrigger, streamStarts, trigger.Spec.SendInitialEvents, trigger.Spec.LabelSelector, trigger.Spec.FieldSelector,
+		historyExpiredReporter(metricControllerHTTPTrigger, r.Recorder, trigger, triggerRefName))
 	if err != nil {
 		r.stopRunningTrigger(triggerRefName)
 
 		return nil, err
 	}
+	streamLogger.V(1).Info("Watch streams opened", "checkpoints", describeCheckpoints(streams.checkpoints()))
 
-	lastResourceVersion := atomic.Pointer[string]{}
-	// Initialize with the resourceVersion the watch was opened at so that
-	// reconnects resume from the correct position instead of "0".
-	if resourceVersion != "" {
-		lastResourceVersion.Store(ptr.To(resourceVersion))
-	} else {
-		lastResourceVersion.Store(ptr.To("0"))
+	// Record the recovery floor before the session accepts its first event:
+	// a crash ahead of the first periodic flush must resume from here, not
+	// from a heuristic cursor that can skip accepted-but-unpersisted events.
+	if err := persistInitialWatchCheckpoints(ctx, r.Client, func() checkpointTarget { return httpTriggerCheckpointTarget{&triggersv1.HTTPTrigger{}} }, triggerKey, triggerUID, triggerGeneration, streams); err != nil {
+		streams.stop()
+		r.stopRunningTrigger(triggerRefName)
+		return nil, fmt.Errorf("persist initial watch checkpoints: %w", err)
 	}
 
-	var (
-		watchersMu      sync.Mutex
-		sessionGen      uint64
-		sessionWatchers []watch.Interface
-	)
-	sessionWatchers = watchers
-
-	// resumeListOptions builds the options used to transparently re-open the
-	// watch stream after the server closes it (see TimeoutSeconds in
-	// buildWatcherListOptions), resuming from the last seen resourceVersion.
-	resumeListOptions := func() metav1.ListOptions {
-		return buildWatcherListOptions(*lastResourceVersion.Load(), false, trigger.Spec.LabelSelector, trigger.Spec.FieldSelector)
-	}
-
-	reconnect := func(expectedGen uint64) error {
-		reopened, err := openWatchers(ctx, watchClients, resumeListOptions())
-		if err != nil {
-			return err
-		}
-
-		watchersMu.Lock()
-		defer watchersMu.Unlock()
-
-		if sessionGen != expectedGen {
-			stopWatchers(reopened)
-
-			return nil // another worker already reconnected
-		}
-
-		sessionWatchers = reopened
-		sessionGen++
-
-		return nil
-	}
+	// Persist the accepted prefix of every stream while the session lives and
+	// once more on a clean stop; the next session resumes from there.
+	go runCheckpointFlusher(ctx, r.Client, streamLogger, session, func() checkpointTarget { return httpTriggerCheckpointTarget{&triggersv1.HTTPTrigger{}} }, triggerKey, triggerUID, triggerGeneration, streams)
 
 	recordRuntimeError := func(errorReason, errorResourceVersion string) {
-		patchCtx, patchCancel := context.WithTimeout(r.ctx, time.Minute)
-		defer patchCancel()
-
-		latest := &triggersv1.HTTPTrigger{}
-		if err := r.Get(patchCtx, client.ObjectKeyFromObject(trigger), latest); err != nil {
-			return
-		}
-		if latest.Generation != trigger.Generation {
-			return
-		}
-
-		// Always refresh ErrorTime so repeated identical runtime delivery
-		// failures still advance status.errorTime; only update reason/resourceVersion
-		// and phase when they have changed so the recovery semantics remain intact.
-		patched := latest.DeepCopy()
-		patched.Status.ErrorTime = metav1.Now()
-		if latest.Status.Phase != triggersv1.TriggerPhaseError || latest.Status.ErrorReason != errorReason || latest.Status.ErrorResourceVersion != errorResourceVersion {
-			patched.Status.ErrorReason = errorReason
-			patched.Status.ErrorResourceVersion = errorResourceVersion
-			patched.Status.Phase = triggersv1.TriggerPhaseError
-		}
-		_ = r.Status().Patch(patchCtx, patched, client.MergeFrom(latest))
+		r.recordRuntimeError(ctx, reconcileLogger, session, triggerRefName, trigger, errorReason, errorResourceVersion)
 	}
 
 	logger := reconcileLogger.WithValues("trigger", triggerRefName, "grv", gvr.String())
@@ -808,111 +690,194 @@ func (r *HTTPTriggerReconciler) createTrigger(reconcileCtx context.Context, reco
 			} else if latest.UID != triggerUID || latest.Generation != triggerGeneration {
 				logger.V(1).Info("Skipping timed out trigger deletion for stale session", "uid", latest.UID, "generation", latest.Generation)
 			} else if latest.GetDeletionTimestamp() == nil || latest.GetDeletionTimestamp().IsZero() {
-				if err := r.Delete(deleteCtx, latest); err != nil && !apierrors.IsNotFound(err) {
+				if deleted, err := deleteTriggerIncarnation(deleteCtx, r.Client, latest); err != nil {
 					logger.Error(err, "Timed out trigger deletion failed")
+				} else if !deleted {
+					logger.V(1).Info("Timed out trigger was replaced or removed before deletion; skipping", "uid", latest.UID)
 				}
 			}
 
-			r.runningTriggersLock.Lock()
-			var stopFn func()
-			if currentSession, ok := r.runningTriggerSessions[triggerRefName]; ok && currentSession == session {
-				stopFn = r.detachRunningTriggerLocked(triggerRefName)
-			}
-			r.runningTriggersLock.Unlock()
-			if stopFn != nil {
-				stopFn()
-			}
+			r.stopSessionIfCurrent(triggerRefName, session)
 		}(session)
 	}
 
 	logger.Info("Watcher started")
 
-	const (
-		minReconnectBackoff = time.Second
-		maxReconnectBackoff = 30 * time.Second
-	)
-
 	deliveryGate := r.get(triggerRefName)
 
-	for i := 1; i <= int(trigger.Spec.Concurrency); i++ {
+	// checkpointRV marks rv accepted on its stream once the delivery
+	// succeeded. Workers complete out of order; the tracker only advances the
+	// persisted checkpoint over the contiguous accepted prefix, so a success
+	// for a newer rv never moves the restart position past an older one that
+	// is still in flight.
+	checkpointRV := func(task httpDeliveryTask) {
+		if task.rv == "" {
+			logger.Error(errors.New("object metadata.resourceVersion is missing or invalid"), "Skipping resourceVersion checkpoint update after successful delivery", "eventType", task.eventType, "name", task.metadata["name"], "namespace", task.metadata["namespace"])
+			return
+		}
+		if task.stream != nil {
+			task.stream.accept.done(task.rv)
+		}
+	}
+
+	// deliverOnce performs one delivery cycle: the sustained-failure gate, the
+	// HTTP call with its retries and, on failure, the bookkeeping plus the
+	// back-off sleep. It reports whether the delivery succeeded. Shared by the
+	// in-memory queue and the durable mailbox path.
+	deliverOnce := func(ctx context.Context, task httpDeliveryTask) bool {
+		if delay := deliveryGate.delay(); delay > 0 {
+			recordDeliveryBackoff(kindHTTPTrigger, triggerRefName)
+			logger.V(1).Info("Delaying delivery due to sustained endpoint failure", "name", task.metadata["name"], "namespace", task.metadata["namespace"], "delay", delay.String(), "consecutiveFailures", deliveryGate.consecutiveFailures())
+			if !sleepContext(ctx, delay) {
+				return false
+			}
+		}
+
+		ok, retryErr := deliverPayload(
+			ctx,
+			logger,
+			httpClient,
+			triggerRefName,
+			task.method,
+			task.url,
+			task.body,
+			task.headers,
+			trigger.Spec.Auth.BasicAuth,
+			userAuthPassword,
+			trigger.Spec.Delivery.Retries,
+			trigger.Spec.Delivery.Timeout.Duration,
+			retryBackoff{min: defaultRetryBackoffMin, max: defaultRetryBackoffMax},
+			task.eventType,
+			task.metadata,
+		)
+		if ok {
+			deliveryGate.recordSuccess()
+			checkpointRV(task)
+			return true
+		}
+
+		if ctx.Err() != nil {
+			// Cancelled mid-delivery: session shutdown (or a lost object lock),
+			// not an endpoint failure. Do not record it against the trigger.
+			return false
+		}
+		deliveryGate.recordFailure()
+		emitTriggerCallFailureEvent(r.Recorder, trigger, triggerRefName, task.method, task.url, watch.EventType(task.eventType), task.metadata, retryErr)
+		recordRuntimeError(fmt.Sprintf("retry failed: %v", retryErr), task.rv)
+		retryDelay := deliveryGate.delay()
+		if retryDelay <= 0 {
+			retryDelay = time.Second
+		}
+		logger.Error(retryErr, "HTTP trigger delivery failed, retrying", "name", task.metadata["name"], "namespace", task.metadata["namespace"], "resourceVersion", task.rv, "retryAfter", retryDelay.String())
+		sleepContext(ctx, retryDelay)
+		return false
+	}
+
+	// deliverTask retries deliverOnce until it succeeds or the session ends.
+	deliverTask := func(task httpDeliveryTask) {
+		for !deliverOnce(ctx, task) {
+			if ctx.Err() != nil {
+				return
+			}
+		}
+	}
+
+	renderer := &httpTaskRenderer{
+		spec:              &trigger.Spec,
+		compiledTemplates: compiledTemplates,
+		headerSecrets:     headerSecrets,
+		signature:         signature,
+		serviceScheme:     serviceScheme,
+		servicePort:       servicePort,
+	}
+
+	// Durable mode (spec.lease.objectSerialization): events are persisted to
+	// per-object mailboxes before being acknowledged and delivered by workers
+	// under the per-object Lease. See httptrigger_mailbox.go.
+	durable := objectSerializationEnabledFor(&trigger.Spec.TriggerSpec)
+	var objectHints []chan string
+	if durable {
+		drainer := &httpMailboxDrainer{
+			logger:         logger,
+			cl:             r.leaseClient(),
+			trigger:        trigger,
+			holderIdentity: objectLockHolderIdentity(triggerSessionHolderIdentity(metricControllerHTTPTrigger, triggerRefName), httpLockPurposeDeliver),
+			lockDuration:   objectLockDurationFor(&trigger.Spec.TriggerSpec),
+			render:         renderer.render,
+			deliver:        deliverOnce,
+		}
+		objectHints = make([]chan string, concurrency)
+		for i := range objectHints {
+			objectHints[i] = make(chan string, httpDeliveryQueueCapacity(concurrency))
+			recordWatcherGoroutineStart(metricControllerHTTPTrigger)
+			go func(hints <-chan string) {
+				defer recordWatcherGoroutineDone(metricControllerHTTPTrigger)
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case objectKey := <-hints:
+						drainer.drainWithRetry(ctx, objectKey)
+					}
+				}
+			}(objectHints[i])
+		}
+	}
+
+	// hintObject routes a mailbox key to the worker owning that object so
+	// deliveries for one object never run concurrently in this process.
+	hintObject := func(objectKey string) bool {
+		objectNamespace, objectName := splitMailboxObjectKey(objectKey)
+		queue := objectHints[dispatchWorkerIndex(objectNamespace, objectName, len(objectHints))]
+		select {
+		case queue <- objectKey:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	if durable {
+		r.startBacklogScanner(ctx, logger, session, trigger, hintObject)
+	}
+
+	// deliveryQueue is a bounded buffer of fully-rendered delivery tasks. The
+	// reader enqueues a task per watch event and moves on immediately, so a slow
+	// endpoint can never block the consumption of subsequent events. The buffer
+	// bounds in-flight memory; when full, the reader applies back-pressure (and
+	// the watcher's own resync/list semantics prevent event loss).
+	deliveryQueue := make(chan httpDeliveryTask, httpDeliveryQueueCapacity(trigger.Spec.Concurrency))
+
+	// Start the delivery worker pool. Concurrency controls how many HTTP calls
+	// run in parallel; each worker pulls tasks and delivers them independently.
+	for i := 1; !durable && i <= int(trigger.Spec.Concurrency); i++ {
 		recordWatcherGoroutineStart(metricControllerHTTPTrigger)
 		go func() {
 			defer recordWatcherGoroutineDone(metricControllerHTTPTrigger)
-			reconnectBackoff := minReconnectBackoff
-			reconnectWatchStream := func(reason string, activeWatchers []watch.Interface, activeGen uint64) bool {
-				stopWatchers(activeWatchers)
-				if ctx.Err() != nil {
-					return false
-				}
-
-				logger.V(1).Info("Watch stream reconnecting", "reason", reason, "gen", activeGen, "lastResourceVersion", *lastResourceVersion.Load())
-				for {
-					if err := reconnect(activeGen); err != nil {
-						logger.Error(err, "Reconnect failed", "reason", reason, "gen", activeGen, "retryAfter", reconnectBackoff.String())
-						if !sleepContext(ctx, reconnectBackoff) {
-							return false
-						}
-						if reconnectBackoff < maxReconnectBackoff {
-							reconnectBackoff *= 2
-							if reconnectBackoff > maxReconnectBackoff {
-								reconnectBackoff = maxReconnectBackoff
-							}
-						}
-						continue
-					}
-
-					logger.V(1).Info("Watch stream reconnected", "reason", reason, "gen", activeGen)
-					reconnectBackoff = minReconnectBackoff
-					return true
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case task := <-deliveryQueue:
+					deliverTask(task)
 				}
 			}
+		}()
+	}
+
+	// A single reader goroutine consumes watch events and enqueues a delivery
+	// task per event. It never performs HTTP calls, so it keeps up with the
+	// watch stream regardless of how slow the endpoint is. Stream reconnects
+	// and expired-history recovery are handled per stream by watchStreamSet.
+	{
+		recordWatcherGoroutineStart(metricControllerHTTPTrigger)
+		go func() {
+			defer recordWatcherGoroutineDone(metricControllerHTTPTrigger)
+			defer streams.stop()
 
 			for {
-				watchersMu.Lock()
-				activeWatchers := sessionWatchers
-				activeGen := sessionGen
-				watchersMu.Unlock()
-
-				_, data, ok := reflect.Select(buildWatcherSelectCases(activeWatchers, ctx.Done()))
+				stream, event, ok := streams.next(ctx)
 				if !ok {
-					if !reconnectWatchStream("closed", activeWatchers, activeGen) {
-						return
-					}
-					continue
-				}
-
-				reconnectBackoff = minReconnectBackoff
-				event := data.Interface().(watch.Event)
-				if event.Type == watch.Error {
-					if !reconnectWatchStream("error event", activeWatchers, activeGen) {
-						return
-					}
-					continue
-				} else if event.Object == nil {
-					continue
-				}
-
-				if event.Type == watch.Bookmark {
-					rv, ok := extractBookmarkResourceVersion(event.Object)
-					if !ok {
-						logger.Error(errors.New("failed to convert bookmark to metav1.PartialObjectMetadata"), "Skipping malformed bookmark event")
-						continue
-					}
-
-					logger.Info("Received bookmark event", "resourceVersion", rv)
-					for {
-						lrv := lastResourceVersion.Load()
-						if natsort.Compare(rv, *lrv) {
-							break
-						} else if lastResourceVersion.CompareAndSwap(lrv, &rv) {
-							break
-						}
-					}
-					continue
-				}
-
-				if _, ok := eventTypes[string(event.Type)]; !ok {
-					continue
+					return
 				}
 
 				event.Object.GetObjectKind().SetGroupVersionKind(gvk)
@@ -921,121 +886,81 @@ func (r *HTTPTriggerReconciler) createTrigger(reconcileCtx context.Context, reco
 					logger.Error(fmt.Errorf("event conversion to unstructured failed"), "Skipping malformed watch event", "eventType", event.Type)
 					continue
 				}
+				rv := unstructuredObj.GetResourceVersion()
+				stream.advanceCursor(rv)
+
+				if _, ok := eventTypes[string(event.Type)]; !ok {
+					stream.accept.mark(rv)
+					continue
+				}
+
+				if isControllerInternalObject(unstructuredObj) {
+					// Session/lock Leases and mailboxes are controller bookkeeping;
+					// a trigger watching Leases must not deliver its own renewals.
+					stream.accept.mark(rv)
+					continue
+				}
 
 				if trigger.Spec.EventFilter != "" {
 					renderedMatch, err := renderTemplateToString(compiledTemplates, filterTemplateName, unstructuredObj.Object)
 					if err != nil {
-						logger.Error(err, "Skipping watch event because event filter evaluation failed", "eventType", event.Type, "resourceVersion", unstructuredObj.GetResourceVersion(), "name", unstructuredObj.GetName(), "namespace", unstructuredObj.GetNamespace())
+						logger.Error(err, "Skipping watch event because event filter evaluation failed", "eventType", event.Type, "resourceVersion", rv, "name", unstructuredObj.GetName(), "namespace", unstructuredObj.GetNamespace())
+						stream.accept.mark(rv)
 						continue
 					}
 					if renderedMatch != trueString {
+						stream.accept.mark(rv)
 						continue
 					}
 				}
 
-				metadata, ok := unstructuredObj.Object["metadata"].(map[string]interface{})
-				if !ok {
-					logger.Error(fmt.Errorf("object metadata is missing or invalid"), "Skipping malformed watch event", "eventType", event.Type, "resourceVersion", unstructuredObj.GetResourceVersion())
+				if rv == "" {
+					logger.Error(errors.New("object metadata.resourceVersion is missing"), "Skipping malformed watch event", "eventType", event.Type, "name", unstructuredObj.GetName(), "namespace", unstructuredObj.GetNamespace())
 					continue
 				}
 
-				for {
-					url, err := buildTriggerURL(trigger.Spec.URL, compiledTemplates, unstructuredObj.Object, serviceScheme, servicePort)
-					if err != nil {
-						logger.Error(err, "Skipping watch event because URL build failed", "eventType", event.Type, "resourceVersion", unstructuredObj.GetResourceVersion(), "name", metadata["name"], "namespace", metadata["namespace"])
-						break
-					}
-
-					body := ""
-					if trigger.Spec.Body.Template != "" {
-						body, err = renderTemplateToString(compiledTemplates, "body_template", unstructuredObj.Object)
-						if err != nil {
-							logger.Error(err, "Skipping watch event because body template rendering failed", "eventType", event.Type, "resourceVersion", unstructuredObj.GetResourceVersion(), "name", metadata["name"], "namespace", metadata["namespace"])
-							break
-						}
-					}
-
-					contentType := "application/json"
-					if trigger.Spec.Body.ContentType != "" {
-						contentType = trigger.Spec.Body.ContentType
-					}
-					headers, err := buildTriggerHeaders(contentType, trigger.Spec.Headers, headerSecrets, compiledTemplates, unstructuredObj.Object)
-					if err != nil {
-						logger.Error(err, "Skipping watch event because header rendering failed", "eventType", event.Type, "resourceVersion", unstructuredObj.GetResourceVersion(), "name", metadata["name"], "namespace", metadata["namespace"])
-						break
-					}
-
-					switch {
-					case trigger.Spec.Body.Signature.HMAC != nil:
-						var hash func() hash.Hash
-						switch trigger.Spec.Body.Signature.HMAC.HashType {
-						case triggersv1.SignatureHashTypeSHA256:
-							hash = sha256.New
-						case triggersv1.SignatureHashTypeSHA512:
-							hash = sha512.New
-						}
-
-						hasher := hmac.New(hash, signature)
-						_, _ = hasher.Write([]byte(body))
-						signatureBytes := hasher.Sum(nil)
-						headers[trigger.Spec.Body.Signature.Header] = hex.EncodeToString(signatureBytes)
-					}
-
-					if delay := deliveryGate.delay(); delay > 0 {
-						recordDeliveryBackoff(kindHTTPTrigger, triggerRefName)
-						logger.V(1).Info("Delaying delivery due to sustained endpoint failure", "name", metadata["name"], "namespace", metadata["namespace"], "delay", delay.String(), "consecutiveFailures", deliveryGate.consecutiveFailures())
-						if !sleepContext(ctx, delay) {
+				if durable {
+					// Persist first, acknowledge second: the mailbox write is
+					// the acceptance point. Rendering happens at drain time from
+					// the stored object so a restart replays the same payload.
+					entry := piTriggerMailboxEntry{EventType: string(event.Type), ResourceVersion: rv, Object: unstructuredObj.Object}
+					if err := enqueueWithBackpressure(ctx, logger, r.leaseClient(), trigger, entry); err != nil {
+						if !errors.Is(err, errMailboxEntryRejected) {
 							return
 						}
+						// Permanent rejection: surface it, checkpoint past
+						// the event and keep the stream alive.
+						reportRejectedMailboxEntry(logger, r.Recorder, trigger, triggerRefName, entry, err)
+						recordRuntimeError(fmt.Sprintf("durable queue write rejected: %v", err), rv)
+						stream.accept.mark(rv)
+						continue
 					}
-
-					ok, retryErr := deliverPayload(
-						ctx,
-						logger,
-						httpClient,
-						triggerRefName,
-						methodOrDefault(trigger.Spec.Method),
-						url,
-						body,
-						headers,
-						trigger.Spec.Auth.BasicAuth,
-						userAuthPassword,
-						trigger.Spec.Delivery.Retries,
-						trigger.Spec.Delivery.Timeout.Duration,
-						retryBackoff{min: defaultRetryBackoffMin, max: defaultRetryBackoffMax},
-						string(event.Type),
-						metadata,
-					)
-					if ok {
-						deliveryGate.recordSuccess()
-						for {
-							rv, ok := metadata["resourceVersion"].(string)
-							if !ok || rv == "" {
-								logger.Error(fmt.Errorf("object metadata.resourceVersion is missing or invalid"), "Skipping resourceVersion checkpoint update after successful delivery", "eventType", event.Type, "name", metadata["name"], "namespace", metadata["namespace"])
-								break
-							}
-							lrv := lastResourceVersion.Load()
-							if natsort.Compare(rv, *lrv) {
-								break
-							} else if lastResourceVersion.CompareAndSwap(lrv, &rv) {
-								break
-							}
-						}
-						break
-					}
-
-					deliveryGate.recordFailure()
-					emitTriggerCallFailureEvent(r.Recorder, trigger, triggerRefName, methodOrDefault(trigger.Spec.Method), url, event.Type, metadata, retryErr)
-					recordRuntimeError(fmt.Sprintf("retry failed: %v", retryErr), unstructuredObj.GetResourceVersion())
-					retryDelay := deliveryGate.delay()
-					if retryDelay <= 0 {
-						retryDelay = time.Second
-					}
-					logger.Error(retryErr, "HTTP trigger delivery failed, retrying", "name", metadata["name"], "namespace", metadata["namespace"], "resourceVersion", unstructuredObj.GetResourceVersion(), "retryAfter", retryDelay.String())
-					if !sleepContext(ctx, retryDelay) {
+					stream.accept.mark(rv)
+					objNS, objName := watchedObjectIdentity(trigger, unstructuredObj.Object)
+					if !hintObject(mailboxObjectKey(objNS, objName)) {
 						return
 					}
 					continue
+				}
+
+				task, err := renderer.render(string(event.Type), unstructuredObj.Object)
+				if err != nil {
+					logger.Error(err, "Skipping watch event", "eventType", event.Type, "resourceVersion", rv, "name", unstructuredObj.GetName(), "namespace", unstructuredObj.GetNamespace())
+					stream.accept.mark(rv)
+					continue
+				}
+				task.stream = stream
+
+				// Enqueue the fully-rendered task and immediately continue reading. A
+				// delivery worker performs the (potentially slow) HTTP call, so a slow
+				// endpoint never blocks the consumption of subsequent watch events.
+				// The event is registered as pending before it is handed over so the
+				// checkpoint cannot pass it until the delivery succeeded.
+				stream.accept.begin(rv)
+				select {
+				case deliveryQueue <- task:
+				case <-ctx.Done():
+					return
 				}
 			}
 		}()
@@ -1047,6 +972,80 @@ func (r *HTTPTriggerReconciler) createTrigger(reconcileCtx context.Context, reco
 // extractBookmarkResourceVersion attempts to extract a resourceVersion from
 // a bookmark event object. It conservatively returns ("", false) when the
 // object has no accessible metadata or resourceVersion.
+
+// startBacklogScanner runs the durable-mode recovery loop for an HTTP session
+// (see startMailboxBacklogScanner).
+func (r *HTTPTriggerReconciler) startBacklogScanner(ctx context.Context, logger logr.Logger, session *triggerSession, trigger *triggersv1.HTTPTrigger, hint func(objectKey string) bool) {
+	startMailboxBacklogScanner(ctx, logger, metricControllerHTTPTrigger, r.authoritativeReader(), session, trigger, hint)
+}
+
+// authoritativeReader returns the uncached reader when wired, else the client.
+func (r *HTTPTriggerReconciler) authoritativeReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// recordRuntimeError records a delivery failure of the given session
+// incarnation on the trigger status.
+//
+// Session cancellation is a shutdown, not a delivery failure: a delivery
+// aborted because the Lease was lost (or the trigger was updated/deleted)
+// must not flip the status of a healthy replacement session to Error. The
+// protocol is therefore: skip when the session is cancelled or lost; re-read
+// the trigger and skip when it is a different incarnation (UID) or
+// generation; re-check cancellation; patch under the session context with an
+// optimistic lock on the revision that was validated, dropping Conflicts.
+func (r *HTTPTriggerReconciler) recordRuntimeError(
+	ctx context.Context,
+	logger logr.Logger,
+	session *triggerSession,
+	triggerRefName string,
+	trigger *triggersv1.HTTPTrigger,
+	errorReason, errorResourceVersion string,
+) {
+	if ctx.Err() != nil || (session != nil && session.leased && session.lost.Load()) {
+		return
+	}
+	// The patch runs under the session context: once this incarnation is
+	// cancelled the request is aborted instead of landing late on a trigger
+	// that a replacement session now owns.
+	patchCtx, patchCancel := context.WithTimeout(ctx, time.Minute)
+	defer patchCancel()
+
+	latest := &triggersv1.HTTPTrigger{}
+	if err := r.Get(patchCtx, client.ObjectKeyFromObject(trigger), latest); err != nil {
+		return
+	}
+	// A delete/recreate under the same name is a different trigger.
+	if latest.UID != trigger.UID || latest.Generation != trigger.Generation {
+		return
+	}
+	if ctx.Err() != nil || (session != nil && session.leased && session.lost.Load()) {
+		return
+	}
+
+	// Always refresh ErrorTime so repeated identical runtime delivery
+	// failures still advance status.errorTime; only update reason/resourceVersion
+	// and phase when they have changed so the recovery semantics remain intact.
+	patched := latest.DeepCopy()
+	patched.Status.ErrorTime = metav1.Now()
+	if latest.Status.Phase != triggersv1.TriggerPhaseError || latest.Status.ErrorReason != errorReason || latest.Status.ErrorResourceVersion != errorResourceVersion {
+		patched.Status.ErrorReason = errorReason
+		patched.Status.ErrorResourceVersion = errorResourceVersion
+		patched.Status.Phase = triggersv1.TriggerPhaseError
+	}
+	// Optimistic lock on the revision we validated: a trigger that was
+	// replaced, re-generated or re-marked Running by a new owner in the
+	// meantime rejects the stale patch with a Conflict, which is simply
+	// dropped (the failure belonged to a session that no longer exists).
+	err := r.Status().Patch(patchCtx, patched, client.MergeFromWithOptions(latest, client.MergeFromWithOptimisticLock{}))
+	if err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) && ctx.Err() == nil {
+		logger.V(1).Info("Runtime error status patch failed", "trigger", triggerRefName, "error", err.Error())
+	}
+}
+
 func extractBookmarkResourceVersion(obj runtime.Object) (string, bool) {
 	if obj == nil {
 		return "", false
@@ -1090,10 +1089,7 @@ func (r *HTTPTriggerReconciler) WatchInit(ctx context.Context) error {
 			continue
 		}
 
-		r.runningTriggersLock.Lock()
-		_, alreadyRunning := r.runningTriggers[refName]
-		r.runningTriggersLock.Unlock()
-		if alreadyRunning {
+		if r.hasLocalSession(refName) {
 			continue
 		}
 
@@ -1105,21 +1101,20 @@ func (r *HTTPTriggerReconciler) WatchInit(ctx context.Context) error {
 		if initErr != nil {
 			// Cancel every session started so far: a partially-initialized
 			// operator must not leave zombie watchers behind.
-			r.runningTriggersLock.Lock()
-			stopFns := make([]func(), 0, len(r.runningTriggers))
-			for runningRef := range r.runningTriggers {
-				if stopFn := r.detachRunningTriggerLocked(runningRef); stopFn != nil {
-					stopFns = append(stopFns, stopFn)
-				}
-			}
-			r.runningTriggersLock.Unlock()
-			for _, stopFn := range stopFns {
-				stopFn()
-			}
+			r.stopAll()
 
 			return initErr
 		}
 		if initResult != nil {
+			// The session did not start (e.g. the coordination Lease is held by
+			// a peer or acquisition conflicted). Do not rely solely on
+			// RequeueAfter: this resync bypasses the reconcile work queue, so a
+			// dropped requeue here would leave a quiet trigger unwatched until
+			// the next partition refresh. Re-notify through the recovery source
+			// so the trigger is reconciled (and retried) promptly.
+			if r.newRecoveryObject != nil {
+				r.recovery.notify(logf.FromContext(ctx), r.newRecoveryObject(trigger.Namespace, trigger.Name))
+			}
 			continue
 		}
 	}
@@ -1131,10 +1126,8 @@ func (r *HTTPTriggerReconciler) WatchInit(ctx context.Context) error {
 func (r *HTTPTriggerReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, maxConcurrentReconciles int, wg *sync.WaitGroup) error {
 	r.ctx = ctx
 	r.Recorder = mgr.GetEventRecorderFor("httptrigger-controller")
+	r.initSessionRegistry(metricControllerHTTPTrigger, httpTriggerRecoveryObject)
 	r.init()
-	r.runningTriggersLock = sync.Mutex{}
-	r.runningTriggers = map[string]func(){}
-	r.runningTriggerSessions = map[string]*httpTriggerSession{}
 	r.triggerLocksLock = sync.Mutex{}
 	r.triggerLocks = map[string]*sync.Mutex{}
 	if r.DeletionWatcher == nil {
@@ -1143,6 +1136,7 @@ func (r *HTTPTriggerReconciler) SetupWithManager(ctx context.Context, mgr ctrl.M
 	if r.PartitionController == nil {
 		r.PartitionController = partition.NewSingleWorkerController()
 	}
+	r.partitionController = r.PartitionController
 	if informer, err := mgr.GetCache().GetInformer(ctx, &triggersv1.HTTPTrigger{}); err != nil {
 		return err
 	} else if err := r.DeletionWatcher.Start(ctx, informer); err != nil {
@@ -1169,46 +1163,12 @@ func (r *HTTPTriggerReconciler) SetupWithManager(ctx context.Context, mgr ctrl.M
 
 		// Cancel every running watcher session and remove its map entry so the
 		// goroutines watching it can terminate promptly.
-		r.runningTriggersLock.Lock()
-		stopFns := make([]func(), 0, len(r.runningTriggers))
-		for refName := range r.runningTriggers {
-			if stopFn := r.detachRunningTriggerLocked(refName); stopFn != nil {
-				stopFns = append(stopFns, stopFn)
-			}
-		}
-		r.runningTriggersLock.Unlock()
-		for _, stopFn := range stopFns {
-			stopFn()
-		}
-
-		// Wait for the sessions to drain so in-flight status writes and watch
-		// loops settle before the manager stops. The wait is bounded so
-		// shutdown never hangs even if a session is stuck.
-		drainStart := time.Now()
-		for {
-			r.runningTriggersLock.Lock()
-			running := len(r.runningTriggers)
-			r.runningTriggersLock.Unlock()
-
-			if running == 0 {
-				return
-			}
-
-			if time.Since(drainStart) >= 30*time.Second {
-				r.runningTriggersLock.Lock()
-				r.runningTriggers = map[string]func(){}
-				r.runningTriggerSessions = map[string]*httpTriggerSession{}
-				r.runningTriggersLock.Unlock()
-
-				return
-			}
-
-			time.Sleep(50 * time.Millisecond)
-		}
+		r.shutdown()
 	}()
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&triggersv1.HTTPTrigger{}).
+		WatchesRawSource(r.recovery.source()).
 		Named("httptrigger").
 		WithOptions(controller.Options{
 			NeedLeaderElection:      ptr.To(true),

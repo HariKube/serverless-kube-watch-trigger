@@ -96,10 +96,15 @@ spec:
             deployment/serverless-kube-watch-trigger-controller-manager \
             -n serverless-kube-watch-trigger-system --timeout=300s
     # This step rewrites the operator into a two-replica, leader-election-free
-    # shape. Restoring it has to happen even when a later step fails, otherwise
-    # the cluster is left with two non-leader replicas and every later run
-    # silently stops reconciling.
-    finally:
+    # shape. It is restored by this step's `cleanup` (not a `finally`):
+    # a step-level finally runs as soon as its own step completes, which would
+    # put the single leader-elected replica back before the trigger is even
+    # created and turn the contention checks below into a single-replica test.
+    # Step-level `cleanup` (unlike `finally`) runs at the END OF THE TEST,
+    # after every later step — also when one of them fails — so the
+    # two-replica, leader-election-free shape is always reverted without
+    # being reverted too early.
+    cleanup:
     - script:
         content: |
           set -uo pipefail

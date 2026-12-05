@@ -37,6 +37,20 @@ const (
 	metricControllerHTTPTrigger  = "httptrigger"
 	metricControllerPiTrigger    = "pitrigger"
 	metricControllerPiTriggerJob = "pitrigger-job"
+
+	// Per-object mailbox drain outcomes.
+	metricMailboxDrainDispatched = "dispatched"
+	metricMailboxDrainBusy       = "busy"
+	metricMailboxDrainFull       = "full"
+	metricMailboxDrainEmpty      = "empty"
+
+	// Watch reconnection outcomes and stable reasons.
+	metricWatchReasonClosed   = "closed"
+	metricWatchReasonError    = "error"
+	metricWatchReasonExpired  = "history_expired"
+	metricWatchResultReopened = "reopened"
+	metricWatchResultFailed   = "failed"
+	metricWatchResultStopped  = "stopped"
 )
 
 // Per-trigger delivery metrics. They are registered on the controller-runtime
@@ -97,6 +111,20 @@ var (
 		Help:      "Number of active controller sessions or controller workers currently running, by controller.",
 	}, []string{"controller"})
 
+	sessionsLostTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "runtime",
+		Name:      "sessions_lost_total",
+		Help:      "Number of watcher sessions torn down because their session Lease could not be renewed or was taken over, by controller.",
+	}, []string{"controller"})
+
+	watchHistoryExpiredTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "runtime",
+		Name:      "watch_history_expired_total",
+		Help:      "Number of times a watch stream had to resume from the current resourceVersion because the API server no longer served the stored cursor (HTTP 410). Events in the gap were not delivered.",
+	}, []string{"controller"})
+
 	reconcilesRunning = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: metricsNamespace,
 		Subsystem: "runtime",
@@ -117,6 +145,56 @@ var (
 		Name:      "pitrigger_jobs_running",
 		Help:      "Number of Pi worker Jobs currently running or reserved for dispatch, per trigger.",
 	}, []string{"trigger"})
+
+	// Mailbox (durable per-object queue) metrics. The mailbox is the backbone
+	// of the effectively-once guarantee: every accepted event must land here
+	// before the stream cursor advances, and exactly one Job/HTTP delivery may
+	// drain each entry. These counters make drops and lock contention visible;
+	// events_dropped_total must stay at zero in a healthy deployment.
+	mailboxEventsEnqueuedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "mailbox",
+		Name:      "events_enqueued_total",
+		Help:      "Total number of events durably written to the per-object mailbox.",
+	}, []string{"kind", "trigger"})
+
+	mailboxEventsDroppedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "mailbox",
+		Name:      "events_dropped_total",
+		Help:      "Total number of accepted events permanently rejected by the API server (usually the watched object exceeds the ConfigMap size limit) and dropped from the durable queue. MUST stay at zero; every drop is also reported via a MailboxWriteRejected warning event.",
+	}, []string{"kind", "trigger"})
+
+	mailboxDequeuesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "mailbox",
+		Name:      "dequeues_total",
+		Help:      "Total number of mailbox head entries successfully dequeued after their Job/HTTP delivery completed.",
+	}, []string{"kind", "trigger"})
+
+	mailboxDrainsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "mailbox",
+		Name:      "object_drains_total",
+		Help:      "Total number of per-object mailbox drain cycles by outcome: dispatched (work created), busy (Job/lock held elsewhere), full (maxJobs reached), empty (nothing queued), error.",
+	}, []string{"kind", "trigger", "result"})
+
+	mailboxLockConflictsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "mailbox",
+		Name:      "object_lock_conflicts_total",
+		Help:      "Total number of times a per-object drain could not acquire the object lock because another holder was inside the critical section.",
+	}, []string{"kind", "trigger"})
+
+	// Watch stream lifecycle metrics. Reconnects are expected occasionally
+	// (server-side timeouts, network blips); a sustained rate of failed
+	// reopens means the trigger cannot keep up with its watched resources.
+	watchReconnectsTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: metricsNamespace,
+		Subsystem: "runtime",
+		Name:      "watch_reconnects_total",
+		Help:      "Number of watch stream reconnection attempts by controller, stable reason and result.",
+	}, []string{"controller", "reason", "result"})
 
 	// PiTrigger job lifecycle metrics: durations, terminal outcomes and requeues.
 	pitriggerJobDurationSeconds = prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -151,12 +229,20 @@ func init() {
 		deliveryRetriesTotal,
 		deliveryBackoffsTotal,
 		controllersRunning,
+		sessionsLostTotal,
+		watchHistoryExpiredTotal,
 		reconcilesRunning,
 		watcherGoroutinesRunning,
 		piTriggerRunningJobs,
 		pitriggerJobDurationSeconds,
 		pitriggerJobTerminalsTotal,
 		pitriggerJobRequeuesTotal,
+		mailboxEventsEnqueuedTotal,
+		mailboxEventsDroppedTotal,
+		mailboxDequeuesTotal,
+		mailboxDrainsTotal,
+		mailboxLockConflictsTotal,
+		watchReconnectsTotal,
 	)
 }
 
@@ -197,6 +283,17 @@ func recordControllerStopped(controller string) {
 
 func recordControllerSessionStart(controller string) {
 	controllersRunning.WithLabelValues(controller).Inc()
+}
+
+// recordSessionLost counts a session torn down due to lease loss; the session
+// stop itself is accounted through recordControllerSessionStop as usual.
+func recordSessionLost(controller string) {
+	sessionsLostTotal.WithLabelValues(controller).Inc()
+}
+
+// recordWatchHistoryExpired counts an expired-history recovery (event gap).
+func recordWatchHistoryExpired(controller string) {
+	watchHistoryExpiredTotal.WithLabelValues(controller).Inc()
 }
 
 func recordControllerSessionStop(controller string) {
@@ -271,4 +368,40 @@ func recordPiTriggerJobTerminal(trigger, outcome, reason string, duration time.D
 // small-cardinality reason label.
 func recordPiTriggerJobRequeue(trigger, reason string) {
 	pitriggerJobRequeuesTotal.WithLabelValues(trigger, reason).Inc()
+}
+
+// recordMailboxEnqueue records one event durably written to the per-object
+// mailbox.
+func recordMailboxEnqueue(kind, trigger string) {
+	mailboxEventsEnqueuedTotal.WithLabelValues(kind, trigger).Inc()
+}
+
+// recordMailboxDrop records one accepted event that was permanently rejected
+// by the API server and dropped from the durable queue. Every drop breaks the
+// at-least-once delivery guarantee for that single event; the caller must also
+// emit a MailboxWriteRejected warning event.
+func recordMailboxDrop(kind, trigger string) {
+	mailboxEventsDroppedTotal.WithLabelValues(kind, trigger).Inc()
+}
+
+// recordMailboxDequeue records one mailbox head entry popped after its work
+// (Job or HTTP delivery) completed.
+func recordMailboxDequeue(kind, trigger string) {
+	mailboxDequeuesTotal.WithLabelValues(kind, trigger).Inc()
+}
+
+// recordMailboxDrain records the outcome of one per-object drain cycle.
+func recordMailboxDrain(kind, trigger, result string) {
+	mailboxDrainsTotal.WithLabelValues(kind, trigger, result).Inc()
+}
+
+// recordMailboxLockConflict records a drain that could not acquire the object
+// lock because another holder was inside the critical section.
+func recordMailboxLockConflict(kind, trigger string) {
+	mailboxLockConflictsTotal.WithLabelValues(kind, trigger).Inc()
+}
+
+// recordWatchReconnect records one watch stream reconnection attempt.
+func recordWatchReconnect(controller, reason, result string) {
+	watchReconnectsTotal.WithLabelValues(controller, reason, result).Inc()
 }

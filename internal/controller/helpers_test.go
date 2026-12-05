@@ -19,8 +19,10 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"text/template"
 	"time"
 
@@ -363,5 +365,62 @@ var _ = Describe("trigger helper utilities", func() {
 
 			Consistently(recorder.Events, 250*time.Millisecond).ShouldNot(Receive())
 		})
+	})
+})
+
+var _ = Describe("advanceMaxResourceVersion", func() {
+	newRV := func(v string) *atomic.Pointer[string] {
+		p := atomic.Pointer[string]{}
+		p.Store(&v)
+		return &p
+	}
+
+	It("advances to a strictly newer resourceVersion", func() {
+		p := newRV("5")
+		Expect(advanceMaxResourceVersion(p, "6")).To(BeTrue())
+		Expect(*p.Load()).To(Equal("6"))
+	})
+
+	It("ignores an equal resourceVersion", func() {
+		p := newRV("7")
+		Expect(advanceMaxResourceVersion(p, "7")).To(BeFalse())
+		Expect(*p.Load()).To(Equal("7"))
+	})
+
+	It("ignores an older resourceVersion (never regresses)", func() {
+		p := newRV("10")
+		Expect(advanceMaxResourceVersion(p, "9")).To(BeFalse())
+		Expect(*p.Load()).To(Equal("10"))
+	})
+
+	It("compares numerically, not lexically (10 > 9)", func() {
+		p := newRV("9")
+		Expect(advanceMaxResourceVersion(p, "10")).To(BeTrue())
+		Expect(*p.Load()).To(Equal("10"))
+	})
+
+	It("stays monotonic under concurrent out-of-order completion", func() {
+		p := newRV("0")
+		var wg sync.WaitGroup
+		// Simulate many delivery workers completing out of order: shuffle a set
+		// of ascending resourceVersions and advance them concurrently. No matter
+		// the interleaving, the checkpoint must converge to the maximum (100).
+		rvs := make([]string, 0, 100)
+		for i := 1; i <= 100; i++ {
+			rvs = append(rvs, fmt.Sprintf("%d", i))
+		}
+		for i := len(rvs) - 1; i > 0; i-- {
+			j := int((uint64(i) * 2654435761) % uint64(i+1)) // deterministic shuffle
+			rvs[i], rvs[j] = rvs[j], rvs[i]
+		}
+		for _, rv := range rvs {
+			wg.Add(1)
+			go func(rv string) {
+				defer wg.Done()
+				advanceMaxResourceVersion(p, rv)
+			}(rv)
+		}
+		wg.Wait()
+		Expect(*p.Load()).To(Equal("100"))
 	})
 })

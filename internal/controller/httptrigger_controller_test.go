@@ -379,11 +379,10 @@ var _ = Describe("HTTPTrigger Controller", func() {
 				DynamicClient: dynamicClient,
 				Scheme:        k8sClient.Scheme(),
 
-				ctx:                 context.Background(),
-				runningTriggersLock: sync.Mutex{},
-				runningTriggers:     map[string]func(){},
-				triggerLocksLock:    sync.Mutex{},
-				triggerLocks:        map[string]*sync.Mutex{},
+				ctx:              context.Background(),
+				sessionRegistry:  sessionRegistry{runningTriggers: map[string]func(){}},
+				triggerLocksLock: sync.Mutex{},
+				triggerLocks:     map[string]*sync.Mutex{},
 			}
 
 			_, err = httpReconciler.Reconcile(ctx, reconcile.Request{

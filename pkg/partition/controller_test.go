@@ -2,12 +2,17 @@ package partition
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestSingleWorkerOwnsAllDistributions(t *testing.T) {
@@ -148,5 +153,58 @@ func TestDistributedControllerNamespaceToleranceAndPreservation(t *testing.T) {
 	emptyCtrl2 := NewDistributedController(k8sfake.NewSimpleClientset(), "", "pod-a")
 	if emptyCtrl2.namespace != "default" {
 		t.Fatalf("expected empty namespace input to be normalized to %q, got %q", "default", emptyCtrl2.namespace)
+	}
+}
+
+// TestRefreshPublishesOwnershipOnlyAfterCommit pins the fail-closed
+// invariant: local routing (OwnedPartitions/OwnsObject) must never reflect
+// claims that were not actually committed to the ConfigMap. If the Update
+// fails (here: conflict injected by a reactor), the controller must keep its
+// previously committed ownership — not the speculatively computed set.
+func TestRefreshPublishesOwnershipOnlyAfterCommit(t *testing.T) {
+	clientset := k8sfake.NewSimpleClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: DefaultConfigMapName, Namespace: "operators"},
+		Data:       map[string]string{},
+	})
+
+	// Force every ConfigMap update to conflict so no claim can commit.
+	conflict := true
+	clientset.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if !conflict {
+			return false, nil, nil
+		}
+		return true, nil, apierrors.NewConflict(
+			schema.GroupResource{Group: "", Resource: "configmaps"},
+			DefaultConfigMapName,
+			errors.New("injected conflict"),
+		)
+	})
+
+	controller := NewDistributedController(clientset, "operators", "pod-a")
+	err := controller.Refresh(context.Background())
+	if err == nil {
+		t.Fatal("expected Refresh to fail after exhausting conflict retries")
+	}
+
+	// Even though claimPartitions computed a full quota for the sole active
+	// pod, none of it was committed, so nothing may be advertised locally.
+	if owned := controller.OwnedPartitions(); len(owned) != 0 {
+		t.Fatalf("speculative ownership published despite failed commit: %#v", owned)
+	}
+	if controller.OwnsDistribution(partitionName(1)) {
+		t.Fatal("OwnsDistribution reports ownership that was never committed (not fail-closed)")
+	}
+
+	// Now stop injecting conflicts; a successful refresh must publish the
+	// committed claims on the same controller instance.
+	conflict = false
+	if err := controller.Refresh(context.Background()); err != nil {
+		t.Fatalf("refresh after clearing conflicts: %v", err)
+	}
+	if owned := controller.OwnedPartitions(); len(owned) != 100 {
+		t.Fatalf("expected all 100 partitions after a clean commit, got %d", len(owned))
+	}
+	if !controller.OwnsDistribution(partitionName(1)) {
+		t.Fatal("OwnsDistribution must report committed ownership after a clean commit")
 	}
 }

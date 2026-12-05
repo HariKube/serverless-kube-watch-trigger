@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -58,9 +59,7 @@ func (r *PiTriggerJobReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, nil
 	}
 
-	// update running job counts for the owning trigger
 	triggerRef := job.Namespace + "/" + triggerName
-	sharedPiTriggerJobCounterRegistry.get(triggerRef).releaseTerminalJob(job)
 
 	trigger := &triggersv1.PiTrigger{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: job.Namespace, Name: triggerName}, trigger); err != nil {
@@ -69,11 +68,31 @@ func (r *PiTriggerJobReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		return ctrl.Result{}, err
 	}
+	if !jobBelongsToTrigger(job, trigger) {
+		// The trigger was deleted and recreated under the same name; this Job
+		// belongs to the old incarnation and must neither drive the new
+		// trigger's mailbox drain nor its error status.
+		logger.V(1).Info("Ignoring terminal Job of a previous trigger incarnation", "job", job.Name, "jobTriggerUID", job.Annotations[piTriggerUIDAnnotation], "triggerUID", trigger.UID)
+		return ctrl.Result{}, nil
+	}
 
+	// Release the maxJobs slot only after the incarnation gate so an old Job
+	// finishing cannot decrement the replacement's running count.
+	sharedPiTriggerJobCounterRegistry.get(triggerRef).releaseTerminalJob(job, trigger)
+
+	// Write ordering matters: the failure status/metadata patches below are
+	// optimistic-lock patches built on the revision read above. The drain
+	// stamp (requestMailboxDrain) bumps the trigger's resourceVersion, so it
+	// must come AFTER them or every failed Job would conflict with its own
+	// status update, requeue, stamp again and never record its error.
 	if failed {
 		// preserve existing status patch behaviour
 		latest := trigger.DeepCopy()
 		updated := latest.DeepCopy()
+		// current tracks the newest revision we hold; a successful status
+		// patch bumps the resourceVersion and the metadata patch below must
+		// build on that revision or its optimistic lock would always fail.
+		current := latest
 		newErrorReason := fmt.Sprintf("pi worker job %s failed: %s", job.Name, reason)
 		newErrorRV := job.Annotations[piTriggerResourceVersionAnnotation]
 		if updated.Status.ErrorReason != newErrorReason || updated.Status.ErrorResourceVersion != newErrorRV {
@@ -81,13 +100,21 @@ func (r *PiTriggerJobReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			updated.Status.ErrorTime = metav1.Now()
 			updated.Status.ErrorResourceVersion = newErrorRV
 
-			if err := r.Status().Patch(ctx, updated, client.MergeFrom(latest)); err != nil {
+			// Optimistic lock: the trigger read above is the incarnation and
+			// revision we validated; if it changed underneath us (replaced,
+			// or updated by its owner), re-run against the fresh object
+			// instead of overwriting blindly.
+			if err := r.Status().Patch(ctx, updated, client.MergeFromWithOptions(latest, client.MergeFromWithOptimisticLock{})); err != nil {
 				if apierrors.IsNotFound(err) {
 					return ctrl.Result{}, nil
+				}
+				if apierrors.IsConflict(err) {
+					return ctrl.Result{Requeue: true}, nil
 				}
 				logger.Error(err, "Trigger status update failed")
 				return ctrl.Result{}, err
 			}
+			current = updated
 		}
 
 		// classify reason into a small-cardinality label for metrics
@@ -102,22 +129,43 @@ func (r *PiTriggerJobReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		// observes the event and can perform recovery processing; this keeps
 		// the status-based recovery flow intact while ensuring the trigger
 		// controller is requeued.
-		metaLatest := trigger.DeepCopy()
+		metaLatest := current.DeepCopy()
 		metaUpdated := metaLatest.DeepCopy()
 		if metaUpdated.Annotations == nil {
 			metaUpdated.Annotations = map[string]string{}
 		}
 		metaUpdated.Annotations["triggers.harikube.info/worker-failed-requeue"] = time.Now().UTC().Format(time.RFC3339Nano)
-		if err := r.Patch(ctx, metaUpdated, client.MergeFrom(metaLatest)); err != nil {
+		if err := r.Patch(ctx, metaUpdated, client.MergeFromWithOptions(metaLatest, client.MergeFromWithOptimisticLock{})); err != nil {
 			if apierrors.IsNotFound(err) {
 				return ctrl.Result{}, nil
+			}
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{Requeue: true}, nil
 			}
 			logger.Error(err, "Trigger metadata update (requeue) failed")
 			return ctrl.Result{}, err
 		}
 	}
 
+	// On ANY terminal job (success or failure), nudge the owning PiTrigger so
+	// its reconcile drains events that were queued in per-object mailboxes while
+	// this job was in flight. The PiTrigger controller is the sole Job creator,
+	// so this only signals completion; it never creates Jobs here. The helper
+	// re-reads the trigger, so it is not affected by the patches above.
+	if err := r.enqueueOwningTriggerDrain(ctx, job, trigger); err != nil {
+		if !apierrors.IsNotFound(err) && !errors.Is(err, errStaleTriggerIncarnation) {
+			logger.Error(err, "Failed to enqueue owning trigger drain")
+			return ctrl.Result{}, err
+		}
+	}
+
 	return ctrl.Result{}, nil
+}
+
+// enqueueOwningTriggerDrain stamps the drain-request annotation on the owning
+// PiTrigger so its reconcile drains any per-object mailbox backlog.
+func (r *PiTriggerJobReconciler) enqueueOwningTriggerDrain(ctx context.Context, job *batchv1.Job, trigger *triggersv1.PiTrigger) error {
+	return requestMailboxDrain(ctx, r.Client, piTriggerRecoveryObject(job.Namespace, trigger.Name), trigger.UID)
 }
 
 func derivePiJobResult(job *batchv1.Job) (failed bool, terminal bool, reason string) {
