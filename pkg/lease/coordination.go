@@ -92,22 +92,6 @@ func ReleaseContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), DefaultReleaseTimeout)
 }
 
-// TryAcquireCoordinationLease acquires, renews or takes over the lease at key
-// on behalf of holderIdentity. See the package comment for semantics. It never
-// blocks waiting for a foreign holder; it reports RequeueAfter instead.
-func TryAcquireCoordinationLease(
-	ctx context.Context,
-	cl client.Client,
-	key client.ObjectKey,
-	holderIdentity string,
-	now time.Time,
-	leaseDuration time.Duration,
-) (CoordinationAcquireResult, error) {
-	return TryAcquireCoordinationLeaseWithOptions(
-		ctx, cl, key, holderIdentity, now, leaseDuration, CoordinationLeaseOptions{},
-	)
-}
-
 // TryAcquireCoordinationLeaseWithOptions is TryAcquireCoordinationLease with
 // metadata options applied on create and on takeover.
 func TryAcquireCoordinationLeaseWithOptions(
@@ -305,49 +289,6 @@ func ReleaseCoordinationLease(
 	}
 
 	return fmt.Errorf("release coordination lease %s/%s: %w", key.Namespace, key.Name, ErrRetriesExhausted)
-}
-
-// DeleteCoordinationLease removes the Lease object when it is free or held by
-// holderIdentity. A lease held by a live foreign holder is left untouched and
-// the function returns nil, so a stale replica can never destroy a lock the
-// current owner relies on. Deletion is fenced with the observed
-// resourceVersion so a concurrent takeover is not clobbered.
-func DeleteCoordinationLease(
-	ctx context.Context,
-	cl client.Client,
-	key client.ObjectKey,
-	holderIdentity string,
-	now time.Time,
-) error {
-	for attempt := 0; attempt < leasePatchAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		current := &coordinationv1.Lease{}
-		if err := cl.Get(ctx, key, current); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil
-			}
-			return err
-		}
-		if !holderIdentityEqual(current, holderIdentity) && CoordinationLeaseRemaining(current, now) > 0 {
-			return nil
-		}
-		err := cl.Delete(ctx, current, client.Preconditions{
-			UID:             &current.UID,
-			ResourceVersion: &current.ResourceVersion,
-		})
-		if err == nil || apierrors.IsNotFound(err) {
-			return nil
-		}
-		if apierrors.IsConflict(err) {
-			backoff(ctx, attempt)
-			continue
-		}
-		return err
-	}
-
-	return fmt.Errorf("delete coordination lease %s/%s: %w", key.Namespace, key.Name, ErrRetriesExhausted)
 }
 
 // CoordinationLeaseRemaining reports how long the current holder still owns the

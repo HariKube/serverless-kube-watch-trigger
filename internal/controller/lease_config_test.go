@@ -147,7 +147,7 @@ func TestTriggerSessionLeaseDerivedValues(t *testing.T) {
 	spec := &triggersv1.TriggerSpec{Lease: &triggersv1.LeaseSpec{Duration: metav1.Duration{Duration: 12 * time.Second}}}
 	registry := &sessionRegistry{}
 	registry.initSessionRegistry("httptrigger", httpTriggerRecoveryObject)
-	registry.partitionController = partition.NewDistributedController(nil, "default", "test-pod")
+	registry.partitionController = partition.NewDistributedControllerWithOptions(nil, "default", "test-pod", partition.Options{})
 	cl := sessionLeaseTestClient(t, trigger)
 	fromSpec, result, err := registry.acquireSessionLease(context.Background(), cl, cl.Scheme(), logr.Discard(), drainTestRef, trigger, spec)
 	if err != nil || result != nil || fromSpec.duration != 12*time.Second || fromSpec.controller != "httptrigger" {
@@ -176,7 +176,7 @@ func TestAcquireTriggerSessionLeasePaths(t *testing.T) {
 			t.Fatalf("expected owner reference and labels, got %#v", obj.ObjectMeta)
 		}
 		// Renew succeeds for the holder.
-		if renewed, err := renewTriggerSessionLease(ctx, cl, sessionLease); err != nil || !renewed {
+		if renewed, err := renewTriggerSessionLeaseUntil(ctx, cl, sessionLease, time.Time{}); err != nil || !renewed {
 			t.Fatalf("renew: renewed=%v err=%v", renewed, err)
 		}
 		// Release clears the holder.
@@ -184,7 +184,7 @@ func TestAcquireTriggerSessionLeasePaths(t *testing.T) {
 		if err := cl.Get(ctx, sessionLease.key(), obj); err != nil || obj.Spec.HolderIdentity != nil {
 			t.Fatalf("expected released lease, got holder=%v err=%v", obj.Spec.HolderIdentity, err)
 		}
-		if renewed, err := renewTriggerSessionLease(ctx, cl, sessionLease); err != nil || renewed {
+		if renewed, err := renewTriggerSessionLeaseUntil(ctx, cl, sessionLease, time.Time{}); err != nil || renewed {
 			t.Fatalf("renew after release must report lost, got renewed=%v err=%v", renewed, err)
 		}
 	})
@@ -228,7 +228,7 @@ func TestAcquireTriggerSessionLeasePaths(t *testing.T) {
 		if _, err := acquireTriggerSessionLease(ctx, cl, scheme, logr.Discard(), &sessionLease, trigger); !errors.Is(err, boom) {
 			t.Fatalf("expected boom, got %v", err)
 		}
-		if _, err := renewTriggerSessionLease(ctx, cl, sessionLease); !errors.Is(err, boom) {
+		if _, err := renewTriggerSessionLeaseUntil(ctx, cl, sessionLease, time.Time{}); !errors.Is(err, boom) {
 			t.Fatalf("renew expected boom, got %v", err)
 		}
 		// Release logs and swallows errors.
@@ -458,7 +458,7 @@ func TestDispatchPiJobClusterScopedObjectUsesConsistentIdentity(t *testing.T) {
 		t.Fatalf("expected busy for in-flight cluster-scoped object, got %v", err)
 	}
 	// The mailbox must live under the same identity the Job annotation uses.
-	if depth, _ := mailboxDepth(ctx, cl, trigger, trigger.Namespace, "node-1"); depth != 1 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, trigger.Namespace, "node-1"); depth != 1 {
 		t.Fatalf("expected mailbox keyed by trigger namespace, depth=%d", depth)
 	}
 	markJobTerminal(t, cl, inFlightJobName(t, cl))
@@ -512,7 +512,7 @@ func TestDispatchPiJobPreservesFifoWhenBacklogExists(t *testing.T) {
 	if n, _, err := r.drainObjectMailbox(ctx, drainTestRef, trigger, trigger.Namespace, "my-config"); err != nil || n != 1 {
 		t.Fatalf("drain RV102: n=%d err=%v", n, err)
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, trigger.Namespace, "my-config"); depth != 0 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, trigger.Namespace, "my-config"); depth != 0 {
 		t.Fatalf("expected empty mailbox, depth=%d", depth)
 	}
 }
@@ -535,7 +535,7 @@ func TestDispatchPiJobQueuesWhenObjectLockHeldElsewhere(t *testing.T) {
 	if got := countPiJobs(t, cl); got != 0 {
 		t.Fatalf("no job may be created while another holder owns the lock, got %d", got)
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, trigger.Namespace, "my-config"); depth != 1 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, trigger.Namespace, "my-config"); depth != 1 {
 		t.Fatalf("expected event queued, depth=%d", depth)
 	}
 	// Drain from this replica is likewise fenced out.
@@ -592,7 +592,7 @@ func TestDispatchPiJobWithObjectSerializationDisabled(t *testing.T) {
 	if err := cl.List(ctx, leases); err != nil || len(leases.Items) != 0 {
 		t.Fatalf("no object lock may be created when serialization is disabled, got %d err=%v", len(leases.Items), err)
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, trigger.Namespace, "my-config"); depth != 0 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, trigger.Namespace, "my-config"); depth != 0 {
 		t.Fatalf("no mailbox may be used, depth=%d", depth)
 	}
 	// Drain is a no-op and must not error.

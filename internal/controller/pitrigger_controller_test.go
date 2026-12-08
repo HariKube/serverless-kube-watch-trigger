@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -476,7 +475,7 @@ func newPiReconciler() *PiTriggerReconciler {
 // leaseless).
 func newDistributedPiReconciler() *PiTriggerReconciler {
 	r := newPiReconciler()
-	r.PartitionController = partition.NewDistributedController(fake.NewSimpleClientset(), "default", "test-pod")
+	r.PartitionController = partition.NewDistributedControllerWithOptions(fake.NewSimpleClientset(), "default", "test-pod", partition.Options{})
 	Expect(r.PartitionController.Refresh(ctx)).To(Succeed())
 	r.partitionController = r.PartitionController
 	return r
@@ -776,83 +775,6 @@ var _ = Describe("PiTrigger Controller", func() {
 			r.runningTriggersLock.Lock()
 			defer r.runningTriggersLock.Unlock()
 			Expect(r.runningTriggers).NotTo(HaveKey(ns + "/" + name))
-		})
-	})
-
-	Context("watcher error handling", func() {
-		It("handles benign closed-channel watcher shutdown with local teardown only", func() {
-			recorder := record.NewFakeRecorder(1)
-			runningTriggersLock := sync.Mutex{}
-			runningTriggers := map[string]func(){"default/pitrigger-event": func() {}}
-			trigger := &triggersv1.PiTrigger{ObjectMeta: metav1.ObjectMeta{Name: "pitrigger-event", Namespace: ns}}
-
-			cancelCalled := false
-			stopCalled := false
-			runningTriggers["default/pitrigger-event"] = func() { cancelCalled = true }
-
-			patchCalls := &atomic.Int32{}
-
-			handleTriggerWatcherError(
-				context.Background(),
-				errors.New("closed channel"),
-				logr.Discard(),
-				recorder,
-				trigger,
-				"default/pitrigger-event",
-				"42",
-				&runningTriggersLock,
-				runningTriggers,
-				context.Background().Done(),
-				func() { stopCalled = true },
-				func(_ context.Context, _ metav1.Time, _, _ string) (bool, error) {
-					patchCalls.Add(1)
-					return true, nil
-				},
-			)
-
-			// local teardown must occur
-			Expect(cancelCalled).To(BeTrue())
-			Expect(stopCalled).To(BeTrue())
-			Expect(runningTriggers).NotTo(HaveKey("default/pitrigger-event"))
-
-			// benign closed-channel path must NOT patch status or emit a warning event
-			Consistently(func() int32 { return patchCalls.Load() }, 2*time.Second, 100*time.Millisecond).Should(BeZero())
-			Consistently(recorder.Events, 2*time.Second, 100*time.Millisecond).ShouldNot(Receive())
-		})
-
-		It("does not patch status when the controller context is cancelled (shutdown)", func() {
-			runningTriggersLock := sync.Mutex{}
-			runningTriggers := map[string]func(){}
-			trigger := &triggersv1.PiTrigger{ObjectMeta: metav1.ObjectMeta{Name: "pitrigger-shutdown", Namespace: ns}}
-
-			cancelCalled := false
-			runningTriggers["default/pitrigger-shutdown"] = func() { cancelCalled = true }
-			patchCalls := &atomic.Int32{}
-
-			shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
-			shutdownCancel()
-
-			handleTriggerWatcherError(
-				shutdownCtx,
-				errors.New("shutting down"),
-				logr.Discard(),
-				record.NewFakeRecorder(1),
-				trigger,
-				"default/pitrigger-shutdown",
-				"0",
-				&runningTriggersLock,
-				runningTriggers,
-				context.Background().Done(),
-				func() {},
-				func(_ context.Context, _ metav1.Time, _, _ string) (bool, error) {
-					patchCalls.Add(1)
-					return true, nil
-				},
-			)
-
-			Expect(cancelCalled).To(BeTrue())
-			Expect(runningTriggers).NotTo(HaveKey("default/pitrigger-shutdown"))
-			Consistently(func() int32 { return patchCalls.Load() }, 2*time.Second, 100*time.Millisecond).Should(BeZero())
 		})
 	})
 
@@ -1810,7 +1732,7 @@ var _ = Describe("PiTrigger Controller", func() {
 					"partition.item-1": "pod-b",
 				},
 			})
-			partitionController := partition.NewDistributedController(clientset, ns, "pod-a")
+			partitionController := partition.NewDistributedControllerWithOptions(clientset, ns, "pod-a", partition.Options{})
 			Expect(partitionController.Refresh(bgCtx)).To(Succeed())
 
 			// create an unlabeled trigger; the persisted object may not retain a synthetic CreationTimestamp,
@@ -1919,7 +1841,7 @@ var _ = Describe("PiTrigger Controller", func() {
 					"partition.item-1": "pod-b",
 				},
 			})
-			partitionController := partition.NewDistributedController(clientset, ns, "pod-a")
+			partitionController := partition.NewDistributedControllerWithOptions(clientset, ns, "pod-a", partition.Options{})
 			Expect(partitionController.Refresh(bgCtx)).To(Succeed())
 
 			// create an unlabeled trigger with a short live timeout and a cleanup finalizer
@@ -2018,7 +1940,7 @@ var _ = Describe("PiTrigger Controller", func() {
 					"partition.item-2": "pod-b",
 				},
 			})
-			partitionController := partition.NewDistributedController(clientset, ns, "pod-a")
+			partitionController := partition.NewDistributedControllerWithOptions(clientset, ns, "pod-a", partition.Options{})
 			Expect(partitionController.Refresh(bgCtx)).To(Succeed())
 
 			trigger := &triggersv1.PiTrigger{

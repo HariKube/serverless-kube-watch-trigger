@@ -132,13 +132,6 @@ func (t *acceptanceTracker) value() string {
 	return t.checkpoint
 }
 
-// pending reports how many received events are not yet accepted.
-func (t *acceptanceTracker) pending() int {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return len(t.entries)
-}
-
 // watchStream is one namespace (or cluster-wide) watch of a trigger.
 type watchStream struct {
 	key    string

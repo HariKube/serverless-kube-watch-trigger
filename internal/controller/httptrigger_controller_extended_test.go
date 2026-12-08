@@ -37,7 +37,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	unstructured "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -96,7 +95,7 @@ func newReconciler() *HTTPTriggerReconciler {
 // tests need this; the default single-worker mode is leaseless).
 func newDistributedReconciler() *HTTPTriggerReconciler {
 	r := newReconciler()
-	r.PartitionController = partition.NewDistributedController(fake.NewSimpleClientset(), "default", "test-pod")
+	r.PartitionController = partition.NewDistributedControllerWithOptions(fake.NewSimpleClientset(), "default", "test-pod", partition.Options{})
 	Expect(r.PartitionController.Refresh(ctx)).To(Succeed())
 	r.partitionController = r.PartitionController
 	return r
@@ -1631,35 +1630,6 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 	})
 
 	// ─────────────────────────────────────────────────────────────
-	// Bookmark compatibility (unit-test only)
-	// ─────────────────────────────────────────────────────────────
-	Context("Bookmark compatibility", func() {
-		It("accepts bookmark events backed by non-PartialObjectMetadata (compat)", func() {
-			// Simulate a bookmark event whose object is an unstructured.Unstructured
-			unstr := &unstructured.Unstructured{
-				Object: map[string]interface{}{
-					"metadata": map[string]interface{}{
-						"resourceVersion": "rv-unstructured",
-					},
-				},
-			}
-
-			// PartialObjectMetadata also supported
-			pom := &metav1.PartialObjectMetadata{}
-			pom.SetResourceVersion("rv-pom")
-
-			// The helper extractBookmarkResourceVersion
-			// should accept both types and return the resourceVersion successfully.
-			rv, ok := extractBookmarkResourceVersion(unstr)
-			Expect(ok).To(BeTrue())
-			Expect(rv).To(Equal("rv-unstructured"))
-
-			rv2, ok := extractBookmarkResourceVersion(pom)
-			Expect(ok).To(BeTrue())
-			Expect(rv2).To(Equal("rv-pom"))
-		})
-	})
-
 	// ─────────────────────────────────────────────────────────────
 	// SetupWithManager shutdown goroutine
 	// ─────────────────────────────────────────────────────────────
@@ -2090,7 +2060,7 @@ var _ = Describe("HTTPTrigger Controller - additional coverage", func() {
 					"partition.item-2": "pod-b",
 				},
 			})
-			partitionController := partition.NewDistributedController(clientset, ns, "pod-a")
+			partitionController := partition.NewDistributedControllerWithOptions(clientset, ns, "pod-a", partition.Options{})
 			Expect(partitionController.Refresh(bgCtx)).To(Succeed())
 
 			trigger := &triggersv1.HTTPTrigger{

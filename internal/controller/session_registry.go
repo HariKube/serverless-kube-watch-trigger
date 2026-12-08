@@ -345,13 +345,6 @@ func (s *sessionRegistry) stopAll() {
 	}
 }
 
-// runningCount returns the number of registered sessions.
-func (s *sessionRegistry) runningCount() int {
-	s.runningTriggersLock.Lock()
-	defer s.runningTriggersLock.Unlock()
-	return len(s.runningTriggers)
-}
-
 // shutdown stops every session and returns once the stop functions have
 // settled (bounded by sessionStopAllTimeout). stopAll detaches all registry
 // entries before invoking any stop function, so after it returns no new

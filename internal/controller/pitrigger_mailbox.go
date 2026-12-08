@@ -347,19 +347,6 @@ func dequeueMailboxHead(ctx context.Context, cl client.Client, trigger client.Ob
 	return fmt.Errorf("failed to dequeue mailbox head for %s/%s after retries", key.Namespace, key.Name)
 }
 
-// mailboxDepth reports how many events are pending for the object.
-func mailboxDepth(ctx context.Context, cl client.Client, trigger client.Object, objectNamespace, objectName string) (int, error) {
-	cm := &corev1.ConfigMap{}
-	key := client.ObjectKey{Namespace: trigger.GetNamespace(), Name: mailboxName(trigger, objectNamespace, objectName)}
-	if err := cl.Get(ctx, key, cm); err != nil {
-		if apierrors.IsNotFound(err) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	return len(cm.Data), nil
-}
-
 // sortedMailboxKeys returns entry keys ordered by their resourceVersion.
 func sortedMailboxKeys(data map[string]string) []string {
 	keys := make([]string, 0, len(data))
@@ -529,13 +516,6 @@ func safeDeadline(renewedAt time.Time, leaseDuration time.Duration) time.Time {
 		return renewedAt.Add(leaseDuration / 2)
 	}
 	return renewedAt.Add(leaseDuration - objectLockSafetyMargin)
-}
-
-// safeUntil returns the current end of the safe window.
-func (s *objectLockScope) safeUntil() time.Time {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.deadline
 }
 
 // extend moves the safe window after a successful renewal.

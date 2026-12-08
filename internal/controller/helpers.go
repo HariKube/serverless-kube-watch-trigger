@@ -15,7 +15,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"text/template"
 	"time"
@@ -570,110 +569,6 @@ func emitTriggerCallFailureEvent(recorder record.EventRecorder, trigger client.O
 		fmt.Sprint(metadata["resourceVersion"]),
 		err,
 	)
-}
-
-func handleTriggerWatcherError(
-	controllerCtx context.Context,
-	err error,
-	logger logr.Logger,
-	recorder record.EventRecorder,
-	trigger client.Object,
-	triggerRefName string,
-	errorResourceVersion string,
-	runningTriggersLock *sync.Mutex,
-	runningTriggers map[string]func(),
-	sessionStale <-chan struct{},
-	stopWatchers func(),
-	patchStatus func(context.Context, metav1.Time, string, string) (bool, error),
-) {
-	runningTriggersLock.Lock()
-	defer runningTriggersLock.Unlock()
-
-	cancel, ok := runningTriggers[triggerRefName]
-	if !ok {
-		return
-	}
-
-	select {
-	case <-sessionStale:
-		// The session was cancelled and possibly replaced by a newer one
-		// (trigger update, deletion or shutdown); drop out without touching
-		// shared state.
-		return
-	default:
-	}
-
-	// Suppress benign closed-channel watcher errors when the session is still
-	// active: these typically stem from watcher goroutine shutdown and are not
-	// actionable (should not log, patch status, or emit an event) — but still
-	// perform local teardown so the trigger session shuts down cleanly.
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "closed channel") {
-		cancel()
-		delete(runningTriggers, triggerRefName)
-		stopWatchers()
-		return
-	}
-
-	logger.Error(err, "Watcher closed")
-
-	errorTime := metav1.Now()
-	errorReason := err.Error()
-
-	go func() {
-		for attempt := 0; ; attempt++ {
-			// The controller context is cancelled on manager shutdown; a
-			// worker must never keep retrying against a cancelled context.
-			if controllerCtx.Err() != nil {
-				return
-			}
-
-			if attempt > 0 {
-				select {
-				case <-sessionStale:
-					// The session was cancelled (trigger update, deletion or
-					// shutdown) while this worker was retrying; once cancelled
-					// the recovery reconcile owns the trigger status and this
-					// worker must stop patching.
-					return
-				default:
-				}
-			}
-
-			patchCtx, patchCancel := context.WithTimeout(controllerCtx, time.Minute)
-			applied, patchErr := patchStatus(patchCtx, errorTime, errorReason, errorResourceVersion)
-			patchCancel()
-			if patchErr != nil && !apierrors.IsNotFound(patchErr) {
-				logger.Error(patchErr, "Trigger status update failed")
-
-				<-time.After(time.Second)
-
-				continue
-			}
-
-			if patchErr == nil && applied && recorder != nil {
-				recorder.Eventf(
-					trigger,
-					triggerEventTypeWatcherClosed,
-					triggerEventReasonWatcherClosed,
-					"Watcher closed for %s: error=%q resourceVersion=%s errorTime=%s",
-					triggerRefName,
-					errorReason,
-					errorResourceVersion,
-					errorTime.UTC().Format(time.RFC3339),
-				)
-			}
-
-			if applied {
-				logger.Info("Trigger status successfully updated", "errorReason", errorReason, "errorResourceVersion", errorResourceVersion)
-			}
-
-			break
-		}
-	}()
-
-	cancel()
-	delete(runningTriggers, triggerRefName)
-	stopWatchers()
 }
 
 // deleteTriggerIncarnation deletes obj only while the API server still holds

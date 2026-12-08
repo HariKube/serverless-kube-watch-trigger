@@ -47,13 +47,21 @@ func newTestRegistry(controllerName string, recovery func(namespace, name string
 // partitionController nil, which is treated as single-worker (leaseless).
 func newLeasedTestRegistry(controllerName string, recovery func(namespace, name string) client.Object) *sessionRegistry {
 	reg := newTestRegistry(controllerName, recovery)
-	reg.partitionController = partition.NewDistributedController(nil, "default", "test-pod")
+	reg.partitionController = partition.NewDistributedControllerWithOptions(nil, "default", "test-pod", partition.Options{})
 	return reg
 }
 
 // TestSessionRegistryAcquireIsMandatory verifies both controllers always claim
 // a Lease before a session may start, honour the per-trigger TTL and requeue
 // when a peer holds it.
+// runningCountOf mirrors the removed sessionRegistry.runningCount helper for
+// tests: number of locally running sessions under the registry lock.
+func runningCountOf(s *sessionRegistry) int {
+	s.runningTriggersLock.Lock()
+	defer s.runningTriggersLock.Unlock()
+	return len(s.runningTriggers)
+}
+
 func TestSessionRegistryAcquireIsMandatory(t *testing.T) {
 	for _, tc := range registryControllers() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,7 +170,7 @@ func TestSessionRegistryStartAndStopLifecycle(t *testing.T) {
 				cancelled.Store(true)
 				sessionCancel()
 			})
-			if !reg.hasLocalSession(drainTestRef) || reg.runningCount() != 1 {
+			if !reg.hasLocalSession(drainTestRef) || runningCountOf(reg) != 1 {
 				t.Fatal("session must be registered")
 			}
 			if reg.runningTriggerSessions[drainTestRef] != session {
@@ -289,8 +297,8 @@ func TestSessionRegistryShutdownStopsEverything(t *testing.T) {
 	reg.runningTriggers["b/b"] = nil
 	reg.runningTriggerSessions["b/b"] = &triggerSession{stop: func() { stopped.Add(1) }}
 	reg.shutdown()
-	if stopped.Load() != 2 || reg.runningCount() != 0 {
-		t.Fatalf("expected both sessions stopped and forgotten, stopped=%d running=%d", stopped.Load(), reg.runningCount())
+	if stopped.Load() != 2 || runningCountOf(reg) != 0 {
+		t.Fatalf("expected both sessions stopped and forgotten, stopped=%d running=%d", stopped.Load(), runningCountOf(reg))
 	}
 	// Idempotent on an empty registry; nil recovery object builder is tolerated.
 	reg.shutdown()
@@ -348,8 +356,8 @@ func TestSessionRegistryShutdownStopsSessionsInParallel(t *testing.T) {
 	if elapsed := time.Since(start); elapsed >= sessionStopAllTimeout+5*time.Second {
 		t.Fatalf("shutdown took %v, expected <= %v", elapsed, sessionStopAllTimeout)
 	}
-	if reg.runningCount() != 0 {
-		t.Fatalf("registry must be empty after shutdown, running=%d", reg.runningCount())
+	if runningCountOf(reg) != 0 {
+		t.Fatalf("registry must be empty after shutdown, running=%d", runningCountOf(reg))
 	}
 }
 

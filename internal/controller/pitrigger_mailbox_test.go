@@ -13,6 +13,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -21,6 +22,20 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlclientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+// mailboxDepthOf reports how many events are pending for the object. It replaces
+// the removed production mailboxDepth helper for test assertions.
+func mailboxDepthOf(ctx context.Context, cl client.Client, trigger client.Object, objectNamespace, objectName string) (int, error) {
+	cm := &corev1.ConfigMap{}
+	key := client.ObjectKey{Namespace: trigger.GetNamespace(), Name: mailboxName(trigger, objectNamespace, objectName)}
+	if err := cl.Get(ctx, key, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return len(cm.Data), nil
+}
 
 // drainTestRef is the shared triggerRef used by the drain integration tests.
 const drainTestRef = "default/trig"
@@ -137,7 +152,7 @@ func TestEnqueueCreatesMailboxAndIsIdempotentPerResourceVersion(t *testing.T) {
 		t.Fatalf("enqueue replay: %v", err)
 	}
 
-	depth, err := mailboxDepth(ctx, cl, trigger, "appns", "cfg")
+	depth, err := mailboxDepthOf(ctx, cl, trigger, "appns", "cfg")
 	if err != nil {
 		t.Fatalf("depth: %v", err)
 	}
@@ -221,7 +236,7 @@ func TestDequeueRemovesOnlyMatchingHead(t *testing.T) {
 	if err := dequeueMailboxHead(ctx, cl, trigger, "appns", "cfg", "199"); err != nil {
 		t.Fatalf("stale dequeue should be a no-op, got %v", err)
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, "appns", "cfg"); depth != 2 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, "appns", "cfg"); depth != 2 {
 		t.Fatalf("stale dequeue mutated mailbox, depth=%d", depth)
 	}
 
@@ -265,7 +280,7 @@ func TestEnqueuePreservesFifoAcrossManyEvents(t *testing.T) {
 			t.Fatalf("dequeue %d: %v", i, err)
 		}
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, "appns", "cfg"); depth != 0 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, "appns", "cfg"); depth != 0 {
 		t.Fatalf("mailbox not empty after full drain, depth=%d", depth)
 	}
 }
@@ -456,7 +471,7 @@ func TestDispatchPiJobSerializesPerObject(t *testing.T) {
 	if got := countPiJobs(t, cl); got != 1 {
 		t.Fatalf("busy dispatch must not create a job, got %d jobs", got)
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, "default", "my-config"); depth != 1 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, "default", "my-config"); depth != 1 {
 		t.Fatalf("expected 1 queued event, got depth=%d", depth)
 	}
 
@@ -465,7 +480,7 @@ func TestDispatchPiJobSerializesPerObject(t *testing.T) {
 	if _, _, err := r.dispatchPiJob(ctx, ref, trigger, event2r, obj2r); !errors.Is(err, errPiTriggerObjectBusy) {
 		t.Fatalf("replay while busy: expected errPiTriggerObjectBusy, got %v", err)
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, "default", "my-config"); depth != 1 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, "default", "my-config"); depth != 1 {
 		t.Fatalf("replay must not double-queue, depth=%d", depth)
 	}
 }
@@ -591,7 +606,7 @@ func TestDrainObjectMailboxCompletesBacklogAcrossCompletions(t *testing.T) {
 	if n, _, err := r.drainObjectMailbox(ctx, ref, trigger, "default", "my-config"); err != nil || n != 0 {
 		t.Fatalf("final drain should be empty, dispatched=%d err=%v", n, err)
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, "default", "my-config"); depth != 0 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, "default", "my-config"); depth != 0 {
 		t.Fatalf("mailbox not empty after full drain, depth=%d", depth)
 	}
 	if got := countPiJobs(t, cl); got != 3 {

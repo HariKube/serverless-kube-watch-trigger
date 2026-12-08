@@ -169,6 +169,14 @@ func testStreamStarts(clients map[string]*fakeStreamClient, rvs map[string]strin
 
 // Every namespace stream resumes from its own cursor.
 // Namespace A advancing to 100 must not move namespace B past its unread 90.
+// pendingOf mirrors the removed acceptanceTracker.pending helper for tests:
+// number of registered-but-not-yet-accepted entries.
+func pendingOf(t *acceptanceTracker) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.entries)
+}
+
 func TestWatchStreamsReconnectFromTheirOwnCursor(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -316,15 +324,15 @@ func TestAcceptanceTrackerIsContiguous(t *testing.T) {
 	if got := tr.value(); got != "5" {
 		t.Fatalf("checkpoint must stay at 5 while 10 is pending, got %s", got)
 	}
-	if tr.pending() != 3 {
-		t.Fatalf("expected 3 pending, got %d", tr.pending())
+	if pendingOf(&tr) != 3 {
+		t.Fatalf("expected 3 pending, got %d", pendingOf(&tr))
 	}
 	tr.done("10")
 	if got := tr.value(); got != "12" {
 		t.Fatalf("checkpoint must jump to 12 once the prefix is complete, got %s", got)
 	}
-	if tr.pending() != 0 {
-		t.Fatalf("expected nothing pending, got %d", tr.pending())
+	if pendingOf(&tr) != 0 {
+		t.Fatalf("expected nothing pending, got %d", pendingOf(&tr))
 	}
 	tr.mark("13")
 	tr.begin("14")
@@ -345,7 +353,7 @@ func TestAcceptanceTrackerIsContiguous(t *testing.T) {
 	// Unknown/empty RVs are ignored.
 	tr.done("does-not-exist")
 	tr.begin("")
-	if tr.pending() != 0 {
+	if pendingOf(&tr) != 0 {
 		t.Fatal("empty RV must not register")
 	}
 }

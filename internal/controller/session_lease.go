@@ -219,12 +219,6 @@ func acquireTriggerSessionLease(
 	}
 }
 
-// renewTriggerSessionLease extends the Lease held by this replica. It returns
-// false when the Lease is no longer ours (lost to another holder or deleted).
-func renewTriggerSessionLease(ctx context.Context, cl client.Client, sessionLease triggerSessionLease) (bool, error) {
-	return renewTriggerSessionLeaseUntil(ctx, cl, sessionLease, time.Time{})
-}
-
 // renewTriggerSessionLeaseUntil renews like renewTriggerSessionLease but also
 // gives up at expiresAt (when non-zero). A renewal that cannot complete before
 // the current TTL lapses is reported as an error so the caller tears the

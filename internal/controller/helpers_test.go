@@ -17,7 +17,6 @@ limitations under the License.
 package controller
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -28,7 +27,6 @@ import (
 
 	"k8s.io/client-go/rest"
 
-	"github.com/go-logr/logr"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
@@ -250,121 +248,6 @@ var _ = Describe("trigger helper utilities", func() {
 			Expect(event).To(ContainSubstring("status code is 500"))
 		})
 
-		It("does not report benign closed-channel errors as watcher failures when session is active", func() {
-			recorder := record.NewFakeRecorder(1)
-			runningTriggersLock := sync.Mutex{}
-			runningTriggers := map[string]func(){
-				"default/httptrigger-event": func() {},
-			}
-			trigger := &triggersv1.HTTPTrigger{
-				ObjectMeta: metav1.ObjectMeta{Name: "httptrigger-event", Namespace: ns},
-			}
-
-			cancelCalled := false
-			stopCalled := false
-			runningTriggers["default/httptrigger-event"] = func() {
-				cancelCalled = true
-			}
-
-			var (
-				patchesMu                   sync.Mutex
-				patchedErrorTime            metav1.Time
-				patchedErrorReason          string
-				patchedErrorResourceVersion string
-			)
-
-			handleTriggerWatcherError(
-				context.Background(),
-				errors.New("closed channel"),
-				logr.Discard(),
-				recorder,
-				trigger,
-				"default/httptrigger-event",
-				"42",
-				&runningTriggersLock,
-				runningTriggers,
-				context.Background().Done(),
-				func() {
-					stopCalled = true
-				},
-				func(_ context.Context, errorTime metav1.Time, errorReason, errorResourceVersion string) (bool, error) {
-					patchesMu.Lock()
-					defer patchesMu.Unlock()
-					patchedErrorTime = errorTime
-					patchedErrorReason = errorReason
-					patchedErrorResourceVersion = errorResourceVersion
-
-					return true, nil
-				},
-			)
-
-			// closed channel is considered benign -> do not report (no patch, no Warning event)
-			Consistently(func() string {
-				patchesMu.Lock()
-				defer patchesMu.Unlock()
-
-				return patchedErrorReason
-			}, 250*time.Millisecond).Should(Equal(""))
-
-			patchesMu.Lock()
-			defer patchesMu.Unlock()
-			Expect(patchedErrorTime.IsZero()).To(BeTrue())
-			Expect(patchedErrorResourceVersion).To(Equal(""))
-			Expect(cancelCalled).To(BeTrue())
-			Expect(stopCalled).To(BeTrue())
-			Expect(runningTriggers).NotTo(HaveKey("default/httptrigger-event"))
-
-			Consistently(recorder.Events, 250*time.Millisecond).ShouldNot(Receive())
-		})
-
-		It("does not patch status or tear down state for a superseded session", func() {
-			recorder := record.NewFakeRecorder(1)
-			runningTriggersLock := sync.Mutex{}
-			runningTriggers := map[string]func(){}
-			trigger := &triggersv1.HTTPTrigger{
-				ObjectMeta: metav1.ObjectMeta{Name: "httptrigger-event", Namespace: ns},
-			}
-
-			cancelCalled := false
-			stopCalled := false
-			patchCalled := false
-			runningTriggers["default/httptrigger-event"] = func() {
-				cancelCalled = true
-			}
-
-			// sessionStale already closed -> the session was cancelled and
-			// possibly replaced (trigger update, deletion or shutdown).
-			sessionStale := make(chan struct{})
-			close(sessionStale)
-
-			handleTriggerWatcherError(
-				context.Background(),
-				errors.New("closed channel"),
-				logr.Discard(),
-				recorder,
-				trigger,
-				"default/httptrigger-event",
-				"42",
-				&runningTriggersLock,
-				runningTriggers,
-				sessionStale,
-				func() {
-					stopCalled = true
-				},
-				func(_ context.Context, _ metav1.Time, _, _ string) (bool, error) {
-					patchCalled = true
-
-					return true, nil
-				},
-			)
-
-			Expect(patchCalled).To(BeFalse())
-			Expect(cancelCalled).To(BeFalse())
-			Expect(stopCalled).To(BeFalse())
-			Expect(runningTriggers).To(HaveKey("default/httptrigger-event"))
-
-			Consistently(recorder.Events, 250*time.Millisecond).ShouldNot(Receive())
-		})
 	})
 })
 

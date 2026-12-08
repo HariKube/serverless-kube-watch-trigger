@@ -88,7 +88,7 @@ func TestHTTPAnnotationLeaseLifecycle(t *testing.T) {
 				// Peer-session contention only exists where sessions are fenced:
 				// run this case in distributed-partition mode with a live (fake)
 				// partition map so the controller owns partitions.
-				pc := partition.NewDistributedController(k8sfake.NewSimpleClientset(), trigger.Namespace, "test-pod")
+				pc := partition.NewDistributedControllerWithOptions(k8sfake.NewSimpleClientset(), trigger.Namespace, "test-pod", partition.Options{})
 				if err := pc.Refresh(ctx); err != nil {
 					t.Fatal(err)
 				}

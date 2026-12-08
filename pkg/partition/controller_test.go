@@ -36,7 +36,7 @@ func TestDistributedRefreshClaimsQuotaAndPrunesStaleEntries(t *testing.T) {
 		},
 	})
 
-	controller := NewDistributedController(clientset, "operators", "pod-a")
+	controller := NewDistributedControllerWithOptions(clientset, "operators", "pod-a", Options{})
 	if err := controller.Refresh(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestDistributedRefreshClaimsQuotaAndPrunesStaleEntries(t *testing.T) {
 }
 
 func TestOwnsObjectUsesDistributionLabelInDistributedMode(t *testing.T) {
-	controller := NewDistributedController(k8sfake.NewSimpleClientset(), "operators", "pod-a")
+	controller := NewDistributedControllerWithOptions(k8sfake.NewSimpleClientset(), "operators", "pod-a", Options{})
 	controller.setOwnedPartitions([]string{"item-7"})
 
 	owned := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{DistributionLabelKey: "item-7"}}}
@@ -138,7 +138,7 @@ func TestDistributedControllerNamespaceToleranceAndPreservation(t *testing.T) {
 	}
 
 	// explicit namespace preserved via NewDistributedController
-	ctrl := NewDistributedController(k8sfake.NewSimpleClientset(), ns, "pod-a")
+	ctrl := NewDistributedControllerWithOptions(k8sfake.NewSimpleClientset(), ns, "pod-a", Options{})
 	if ctrl.namespace != ns {
 		t.Fatalf("expected explicit namespace to be preserved, got %q", ctrl.namespace)
 	}
@@ -150,7 +150,7 @@ func TestDistributedControllerNamespaceToleranceAndPreservation(t *testing.T) {
 	}
 
 	// empty namespace provided as an empty string (NewDistributedController) is normalized to "default"
-	emptyCtrl2 := NewDistributedController(k8sfake.NewSimpleClientset(), "", "pod-a")
+	emptyCtrl2 := NewDistributedControllerWithOptions(k8sfake.NewSimpleClientset(), "", "pod-a", Options{})
 	if emptyCtrl2.namespace != "default" {
 		t.Fatalf("expected empty namespace input to be normalized to %q, got %q", "default", emptyCtrl2.namespace)
 	}
@@ -180,7 +180,7 @@ func TestRefreshPublishesOwnershipOnlyAfterCommit(t *testing.T) {
 		)
 	})
 
-	controller := NewDistributedController(clientset, "operators", "pod-a")
+	controller := NewDistributedControllerWithOptions(clientset, "operators", "pod-a", Options{})
 	err := controller.Refresh(context.Background())
 	if err == nil {
 		t.Fatal("expected Refresh to fail after exhausting conflict retries")

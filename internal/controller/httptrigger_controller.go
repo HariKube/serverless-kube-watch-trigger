@@ -33,7 +33,6 @@ import (
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -1044,32 +1043,6 @@ func (r *HTTPTriggerReconciler) recordRuntimeError(
 	if err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) && ctx.Err() == nil {
 		logger.V(1).Info("Runtime error status patch failed", "trigger", triggerRefName, "error", err.Error())
 	}
-}
-
-func extractBookmarkResourceVersion(obj runtime.Object) (string, bool) {
-	if obj == nil {
-		return "", false
-	}
-
-	// Fast-path for the expected PartialObjectMetadata type.
-	if pom, ok := obj.(*metav1.PartialObjectMetadata); ok && pom != nil {
-		rv := pom.GetResourceVersion()
-		if rv == "" {
-			return "", false
-		}
-		return rv, true
-	}
-
-	// Generic accessor for objects that expose metav1.Object metadata
-	acc, err := meta.Accessor(obj)
-	if err != nil || acc == nil {
-		return "", false
-	}
-	rv := acc.GetResourceVersion()
-	if rv == "" {
-		return "", false
-	}
-	return rv, true
 }
 
 func (r *HTTPTriggerReconciler) WatchInit(ctx context.Context) error {

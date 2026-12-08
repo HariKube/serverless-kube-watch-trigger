@@ -73,7 +73,7 @@ func TestDequeueMailboxHeadDoesNotDeleteConcurrentlyEnqueuedEvent(t *testing.T) 
 	if err != nil || !found || head.ResourceVersion != "2" {
 		t.Fatalf("concurrently enqueued RV2 must survive the final dequeue, got found=%v head=%q err=%v", found, head.ResourceVersion, err)
 	}
-	if depth, _ := mailboxDepth(ctx, raw, trigger, "default", "my-config"); depth != 1 {
+	if depth, _ := mailboxDepthOf(ctx, raw, trigger, "default", "my-config"); depth != 1 {
 		t.Fatalf("expected depth 1, got %d", depth)
 	}
 }
@@ -97,7 +97,7 @@ func TestDeleteMailboxRevisionRequiresExactRevision(t *testing.T) {
 	if err := deleteMailboxRevision(ctx, cl, stale); !apierrors.IsConflict(err) {
 		t.Fatalf("expected Conflict for stale revision, got %v", err)
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, "default", "my-config"); depth != 2 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, "default", "my-config"); depth != 2 {
 		t.Fatalf("mailbox must be intact, depth=%d", depth)
 	}
 }
@@ -437,7 +437,7 @@ func TestQueuedEventBehindCrashedLockHolderGetsDrained(t *testing.T) {
 	if got := countPiJobs(t, cl); got != 1 {
 		t.Fatalf("expired lock must not strand the event, got %d Jobs", got)
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, "default", "my-config"); depth != 0 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, "default", "my-config"); depth != 0 {
 		t.Fatalf("mailbox must be empty, depth=%d", depth)
 	}
 }
@@ -473,7 +473,7 @@ func TestDrainContinuesPastTerminalReplay(t *testing.T) {
 	if got := countPiJobs(t, cl); got != 2 {
 		t.Fatalf("expected RV1 (old) and RV2 Jobs, got %d", got)
 	}
-	if depth, _ := mailboxDepth(ctx, cl, trigger, "default", "my-config"); depth != 0 {
+	if depth, _ := mailboxDepthOf(ctx, cl, trigger, "default", "my-config"); depth != 0 {
 		t.Fatalf("both entries must be popped, depth=%d", depth)
 	}
 
@@ -533,13 +533,13 @@ func TestLeaseClientReadsBypassTheCache(t *testing.T) {
 	if result, err := acquireTriggerSessionLease(ctx, r.leaseClient(), scheme, logr.Discard(), &second, trigger); err != nil || result == nil {
 		t.Fatalf("control: a cache that hides the Lease must fail to acquire again, got %v %v", result, err)
 	}
-	if ok, _ := renewTriggerSessionLease(ctx, r.leaseClient(), first); ok {
+	if ok, _ := renewTriggerSessionLeaseUntil(ctx, r.leaseClient(), first, time.Time{}); ok {
 		t.Fatal("control: a blind cache reports ownership lost")
 	}
 
 	// With APIReader wired, reads see the truth.
 	r.APIReader = api
-	if ok, err := renewTriggerSessionLease(ctx, r.leaseClient(), first); err != nil || !ok {
+	if ok, err := renewTriggerSessionLeaseUntil(ctx, r.leaseClient(), first, time.Time{}); err != nil || !ok {
 		t.Fatalf("renewal through the authoritative reader must succeed, got ok=%v err=%v", ok, err)
 	}
 	if result, err := acquireTriggerSessionLease(ctx, r.leaseClient(), scheme, logr.Discard(), &first, trigger); err != nil || result != nil {
@@ -717,6 +717,14 @@ func TestRenewerGivesUpBeforeTTLWhenRenewBlocks(t *testing.T) {
 // TestObjectLockScopeIsBoundedByLeaseLifetime ensures the critical-section
 // context expires before the lock can be taken over, and that release is
 // idempotent.
+// safeDeadlineOf returns the end of the scope's safe window for assertions;
+// it mirrors the removed objectLockScope.safeUntil accessor.
+func safeDeadlineOf(s *objectLockScope) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deadline
+}
+
 func TestObjectLockScopeIsBoundedByLeaseLifetime(t *testing.T) {
 	ctx := context.Background()
 	trigger := newDispatchTrigger()
@@ -727,7 +735,7 @@ func TestObjectLockScopeIsBoundedByLeaseLifetime(t *testing.T) {
 	if err != nil || !acquired {
 		t.Fatalf("acquire: %v %v", acquired, err)
 	}
-	if remaining := time.Until(scope.safeUntil()); remaining > ttl-objectLockSafetyMargin || remaining <= 0 {
+	if remaining := time.Until(safeDeadlineOf(scope)); remaining > ttl-objectLockSafetyMargin || remaining <= 0 {
 		t.Fatalf("safe window must be TTL minus safety margin, remaining=%s", remaining)
 	}
 	// A second holder cannot enter while the scope is live.
@@ -749,7 +757,7 @@ func TestObjectLockScopeIsBoundedByLeaseLifetime(t *testing.T) {
 		t.Fatalf("short ttl acquire: %v %v", acquired3, err)
 	}
 	defer scope3.release()
-	if time.Until(scope3.safeUntil()) <= 0 {
+	if time.Until(safeDeadlineOf(scope3)) <= 0 {
 		t.Fatal("short TTL must still leave a usable window")
 	}
 
@@ -787,7 +795,7 @@ func TestObjectLockScopeKeepAliveExtendsWindow(t *testing.T) {
 	if scope.ctx.Err() != nil {
 		t.Fatal("keepAlive must keep the scope alive past the initial safe window")
 	}
-	if remaining := time.Until(scope.safeUntil()); remaining <= 0 {
+	if remaining := time.Until(safeDeadlineOf(scope)); remaining <= 0 {
 		t.Fatalf("safe window must have been extended, remaining=%s", remaining)
 	}
 

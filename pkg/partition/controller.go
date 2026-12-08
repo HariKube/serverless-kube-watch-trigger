@@ -73,10 +73,6 @@ func NewSingleWorkerController() *Controller {
 	}
 }
 
-func NewDistributedController(clientset kubernetes.Interface, namespace, podName string) *Controller {
-	return NewDistributedControllerWithOptions(clientset, namespace, podName, Options{})
-}
-
 func NewDistributedControllerWithOptions(
 	clientset kubernetes.Interface,
 	namespace, podName string,
